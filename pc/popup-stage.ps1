@@ -38,7 +38,8 @@ foreach ($name in $expected.Keys) {
     if ($name -notmatch '^popup-(text|mode|options|expires-in)\.txt$') { Write-Output "STAGE_FAIL unexpected_file $name"; exit 3 }
     $p = Get-MLPath $name
     if (-not (Test-Path -LiteralPath $p)) { Write-Output "STAGE_FAIL missing_file $name"; exit 3 }
-    $actual = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+    try { $actual = Get-MLSha256 $p }
+    catch { Write-Output "STAGE_FAIL unreadable_file $name"; exit 3 }
     if ($actual -ne $expected[$name]) {
         Write-Output "STAGE_FAIL hash_mismatch file=$name expected=$($expected[$name]) actual=$actual"
         exit 3

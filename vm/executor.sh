@@ -23,8 +23,8 @@ else
   JOB="" TIMEOUT="" INPUT=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --job) JOB="${2:-}"; shift 2 ;;
-      --timeout) TIMEOUT="${2:-}"; shift 2 ;;
+      --job) [ "$#" -ge 2 ] || exit 3; JOB="$2"; shift 2 ;;
+      --timeout) [ "$#" -ge 2 ] || exit 3; TIMEOUT="$2"; shift 2 ;;
       --input) INPUT=1; shift ;;
       *) break ;;
     esac
@@ -44,7 +44,7 @@ elif kind in ("ad", "shell"):
     req["argv"] = rest
 print(json.dumps(req, ensure_ascii=False))
 PYEOF
-)"
+)" || exit 3
 fi
 
 # Wall clock for the whole SSH call = the request's own budget + slack, so the
@@ -56,11 +56,26 @@ VM_TIMEOUT=$(( REQ_TIMEOUT + 40 ))
 
 B64="$(printf '%s' "$JSON" | base64 -w0)"
 CALL="$PC_PYTHON \"$(ml_pc_path executor-call.py)\""
+if [ -n "${PC_EXECUTOR_CALL_EXE:-}" ]; then
+  NATIVE_CALL="$PC_EXECUTOR_CALL_EXE"
+  case "$NATIVE_CALL" in
+    [A-Za-z]:*|\\\\*) ;;
+    *) NATIVE_CALL="$(ml_pc_path "$NATIVE_CALL")" ;;
+  esac
+  # Probe before dispatch. A transport failure after dispatch is still unknown.
+  case "$NATIVE_CALL:$PC_TOOL_DIR" in
+    *\"*|*%*|*\!*|*$'\r'*|*$'\n'*) ;;
+    *)
+      if [ "$(ml_ssh "cmd /d /c if exist \"$NATIVE_CALL\" echo ML_EXECUTOR_NATIVE" </dev/null 2>/dev/null | tr -d '\r')" = ML_EXECUTOR_NATIVE ]; then
+        CALL="\"$NATIVE_CALL\" --tool-dir \"$PC_TOOL_DIR\\.\""
+      fi ;;
+  esac
+fi
 
 run() {
   # cmd.exe caps a command line at 8191 chars: small requests ride in argv
   # (the proven path), large ones go through stdin.
-  if [ "${#B64}" -le 7000 ]; then
+  if [ "${#B64}" -le 7000 ] && [ "$(( ${#B64} + ${#CALL} + 1 ))" -le 8191 ]; then
     timeout "$VM_TIMEOUT" ssh "${ML_SSH_OPTS[@]}" "$ML_TARGET" "$CALL $B64" </dev/null
   else
     printf '%s' "$JSON" | timeout "$VM_TIMEOUT" ssh "${ML_SSH_OPTS[@]}" "$ML_TARGET" "$CALL -"

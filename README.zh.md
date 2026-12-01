@@ -64,9 +64,9 @@
 
 ### 4. 无障碍优先执行器、身份 v3 与经验库
 
-- **本机执行器（`pc/executor-host.py`）**：仅监听回环地址，带随机令牌、请求截止时间、用户空闲等待（`user_idle_floor_s`）与全局可重入输入锁；优先走语义树（`agent-desktop`）和原生 UIA，最后才使用坐标截图（`vm/sem.sh`、`vm/uia.sh`、`vm/seq.sh`、`vm/shot.sh`）。
+- **本机执行器**。C++17 宿主在回环地址上处理逐行 JSON 请求，通过随机令牌、有界队列、双截止和可重入输入锁管理桌面动作。继续调用 `agent-desktop` 和 `uia-helper.ps1`，启动脚本可回退至 `pc/executor-host.py`。
 - **身份 v3 与授权（`vm/muselink_id/`、`pc/muselink-identity.ps1`）**：请求与回信用 HMAC-SHA256 验证，分别使用独立的认证域，带重放保护、代理登记卡、分级策略（`whitelist` / `ask-first` / `legacy`）与封印执行凭据。
-- **共享 MCP 插件（`pc/plugin/mcp_server.py`）**：通过 stdio MCP 为本机代理提供语义操作、UIA、批次执行、截图与经验工具，带逐应用同意闸与 `Muse` 输入优先让行。
+- **共享 MCP 插件**。stdio 服务提供覆盖语义、UIA、批次、截图和询问卡的 14 个基础工具，并支持可选经验库工具。连接原生宿主时仍执行逐应用同意门禁和 `Muse` 输入优先规则。
 - **经验库（`pc/explib/`、`library/`）**：从已验证执行轨迹自动起草方法，按本机/公共库及中文 bigram 相关性检索，并在累计满 5 条已确认条目时弹出一次脱敏批量分享确认（「分享」或「拒绝（不再询问）」）。
 
 ## 架构总览
@@ -85,12 +85,17 @@ Linux / Muse                         Windows / 用户桌面
 
 各层机制与契约详见 [docs/architecture.zh.md](docs/architecture.zh.md) 与 [docs/protocol.zh.md](docs/protocol.zh.md)。
 
+原生执行器并行排空 stdout 和 stderr，通过 Windows Job Object 或 Linux 进程组回收子孙进程。VM 身份路由先验签后解析，并在启动时补投已提交的消息。原生信箱索引使用 SQLite C API、WAL、FTS5 trigram 和影子库重建。构建、切换与实测记录见 [原生内核说明](core/README.md)。
+
+SSH 传输层固定 PC 主机公钥，以 Ed25519 密钥认证客户端。应用层使用两个 HMAC-SHA256 域分别验证 UTF-8 请求原文和回信原文。注册表与授权记录用第三个 HMAC-SHA256 域封印规范化 JSON。
+
 ## 目录
 
 | 目录 | 内容 |
 | --- | --- |
 | `pc/` | Windows 执行器、客户端、弹窗、信箱与桌宠界面、MCP 插件与经验库 |
 | `vm/` | Linux 通道、操作入口、身份 v3、钩子与常驻发版桥 |
+| `core/` | C++17 执行器、支持崩溃恢复的 VM 身份路由、SQLite 原生信箱索引 |
 | `config/` | 唯一站点配置模板、常设授权模板 |
 | `library/` | 公共 CC0 经验 JSON 条目与带 SHA-256 哈希的索引 |
 | `spec/` | 经验 JSON schema 与共享多语言/身份测试向量 |

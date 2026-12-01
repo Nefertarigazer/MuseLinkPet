@@ -402,7 +402,7 @@ if ($TextFile -ne '') {
 function Get-FileFacts([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     return @{
-        sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256 = Get-MLSha256 $path
         size   = (Get-Item -LiteralPath $path).Length
     }
 }

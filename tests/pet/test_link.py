@@ -208,6 +208,10 @@ $script:TestTimer.Start()
         except (OSError, ValueError):
             return {}
 
+    def _stamp_state(self):
+        state = self._popup_state()
+        return state if state.get('layer') and 'focusKept' in state else None
+
     def _popup_command(self, action, text=''):
         path = self.tool / 'popup-test-command.json'
         temp = path.with_suffix('.tmp')
@@ -223,9 +227,8 @@ $script:TestTimer.Start()
     def test_popup_input_pet_done_stamps_then_closes(self):
         process = self._popup('input')
         self.actions.done('req_one')
-        self._until(lambda: self._popup_state().get('layer'))
+        state = self._until(self._stamp_state)
         self.assertEqual(done_info(self.tool)[::2], ('req_one', 'pet_done'))
-        state = self._popup_state()
         self.assertEqual(state['check'], 0)
         self.assertTrue(state['owner'] and state['aligned'] and state['top'] and state['focusKept'])
         self._until(lambda: (self._popup_state().get('ms') or 0) >= STAMP_END_MS)
@@ -252,9 +255,8 @@ $script:TestTimer.Start()
     def test_popup_pet_typed_layer_then_animation_hold_close(self):
         process = self._popup('input')
         self.actions.say('Answer from pet', 'req_one')
-        self._until(lambda: self._popup_state().get('layer'))
+        state = self._until(self._stamp_state)
         self.assertEqual(done_info(self.tool)[::2], ('req_one', 'pet_typed'))
-        state = self._popup_state()
         self.assertEqual(state['check'], 0)
         self.assertTrue(state['owner'] and state['aligned'] and state['top'] and state['focusKept'])
         self._until(lambda: (self._popup_state().get('ms') or 0) >= STAMP_END_MS)
@@ -273,11 +275,11 @@ $script:TestTimer.Start()
     def test_popup_local_stamp_once_and_x_closes_mid_stamp(self):
         process = self._popup('input')
         self._popup_command('double', 'Persist before feedback')
-        self._until(lambda: self._popup_state().get('layer'))
+        state = self._until(self._stamp_state)
         self.assertEqual((self.tool / 'popup-result.txt').read_text(), 'Persist before feedback')
-        self.assertEqual(self._popup_state()['starts'], 1)
+        self.assertEqual(state['starts'], 1)
         self.assertFalse((self.tool / 'popup-draft.txt').exists())
-        self.assertTrue(self._popup_state()['focusKept'] and self._popup_state()['aligned'])
+        self.assertTrue(state['focusKept'] and state['aligned'])
         self._popup_command('close')
         self.assertEqual(process.wait(6), 0)
         self._assert_stamp_cleanup()

@@ -74,12 +74,37 @@ function Write-MLUtf8([string]$path, [string]$text) {
     [System.IO.File]::WriteAllText($path, $text, $script:MLUtf8NoBom)
 }
 
+function Get-MLSha256([string]$path) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($path)
+        try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    } finally { $hash.Dispose() }
+}
+
 # Write to a temp name, then rename over the target: readers never see a
 # half-written file.
 function Write-MLAtomic([string]$path, [string]$text) {
-    $tmp = $path + '.' + $PID + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, $text, $script:MLUtf8NoBom)
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    $tmp = $path + '.' + $PID + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, $text, $script:MLUtf8NoBom)
+        for ($attempt = 0; $attempt -lt 25; ++$attempt) {
+            try {
+                if ([IO.File]::Exists($path)) {
+                    [IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value)
+                } else {
+                    [IO.File]::Move($tmp, $path)
+                }
+                return
+            } catch [IO.IOException] {
+                if ($attempt -eq 24) { throw }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
 }
 
 # popup-done.txt format (v2): line 1 = ISO timestamp, then "REQ:<id>".

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -471,8 +472,37 @@ def _cleanup_stale_builds(index_path):
         pass
 
 
+def _native_write(command, bridge_root, index_path):
+    """Use the configured native writer for both the UI and the existing CLI."""
+    binary = os.environ.get("MUSELINK_MLINDEX_CORE_BIN")
+    if not binary or binary == "python" or not os.path.isfile(binary):
+        return None
+    try:
+        result = subprocess.run(
+            [os.path.abspath(binary), "--root", os.path.abspath(bridge_root),
+             "--index", os.path.abspath(index_path), command],
+            capture_output=True, encoding="utf-8", timeout=120,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except FileNotFoundError:
+        return None
+    if os.name == "nt" and (result.returncode & 0xffffffff) in (0xc0000135, 0xc000007b, 0xc0000139):
+        return None
+    if result.returncode == 3:
+        raise store.WriterBusy("busy")
+    if result.returncode:
+        raise store.SchemaError("native indexer " + command + " failed")
+    row = json.loads(result.stdout)
+    if row.get("ok") is not True:
+        raise store.SchemaError("native indexer returned an invalid response")
+    return {key: row[key] for key in ("files", "messages", "threads", "errors", "changed", "skipped")}
+
+
 def sync(bridge_root, index_path):
     """Incremental update.  Returns counts (files, messages, threads, ...)."""
+    native = _native_write("sync", bridge_root, index_path)
+    if native is not None:
+        return native
     index_path = os.path.abspath(index_path)
     entries = list(sources.list_files(bridge_root))
     disk = set(_norm(path) for path, _, _, _ in entries)
@@ -517,22 +547,6 @@ def sync(bridge_root, index_path):
         writer.close()
 
 
-def _checkpoint_old(path):
-    """Checkpoint the old WAL.  Returns the number of blocking readers."""
-    if not os.path.exists(path):
-        return 0
-    try:
-        conn = sqlite3.connect(path, timeout=5.0)
-        try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            return int(row[0]) if row else 1
-        finally:
-            conn.close()
-    except (sqlite3.Error, OSError):
-        return 1
-
-
 def _remove(path):
     try:
         os.remove(path)
@@ -543,7 +557,7 @@ def _remove(path):
 
 
 def _backup_into(temp, target):
-    """Copy a finished database over a live one (Windows readers hold it open)."""
+    """Commit a finished snapshot while WAL readers retain their transactions."""
     source = sqlite3.connect(temp, timeout=5.0)
     dest = None
     try:
@@ -560,6 +574,9 @@ def _backup_into(temp, target):
 
 def rebuild(bridge_root, index_path):
     """Full scan into a new file, then atomically replace the old index."""
+    native = _native_write("rebuild", bridge_root, index_path)
+    if native is not None:
+        return native
     index_path = os.path.abspath(index_path)
     directory = os.path.dirname(index_path)
     if directory:
@@ -579,23 +596,10 @@ def rebuild(bridge_root, index_path):
             conn = None
             _remove(temp + "-wal")
             _remove(temp + "-shm")
-            busy = _checkpoint_old(index_path)
-            replaced = False
-            if not busy:
-                # No reader was holding the old WAL.  Remove stale sidecars
-                # and do the atomic replace.
-                _remove(index_path + "-wal")
-                _remove(index_path + "-shm")
-                try:
-                    os.replace(temp, index_path)
-                    replaced = True
-                except OSError:
-                    # A reader opened between checkpoint and replace (or
-                    # Windows denied the delete of an open file).  Fall back
-                    # to SQLite's online backup below.
-                    pass
-            if not replaced:
+            if os.path.exists(index_path):
                 _backup_into(temp, index_path)
+            else:
+                os.replace(temp, index_path)
             result = dict(written)
             result.update({"changed": len(records), "skipped": 0})
             return result

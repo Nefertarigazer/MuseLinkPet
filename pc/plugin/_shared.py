@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 
 
 def tool_dir(path=None):
@@ -43,7 +44,27 @@ def atomic(path, value):
 def mutex(base, lane="complete", timeout_ms=10000):
     """The complete name matches Complete-MuseWait/popup-stage byte for byte."""
     if os.name != "nt":
-        raise OSError("popup/state mutexes require Windows")
+        import fcntl
+
+        directory = tool_dir(base) / ".muselink-locks"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        name = hashlib.sha256(lane.encode("utf-8")).hexdigest() + ".lock"
+        fd = os.open(directory / name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            deadline = time.monotonic() + max(0, timeout_ms) / 1000
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("mutex busy") from None
+                    time.sleep(min(0.025, remaining))
+            yield
+        finally:
+            os.close(fd)
+        return
     key = hashlib.sha256(str(tool_dir(base)).lower().encode("utf-8")).hexdigest().upper()
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]

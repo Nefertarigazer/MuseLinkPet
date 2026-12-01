@@ -38,6 +38,7 @@ pc/pet/ui/packs/*/source/
 # a mailbox created by running the package from this checkout (never deploy it)
 pc/muse-bridge/
 pc/identities/
+pc/.muselink-locks/
 
 # local launcher source fingerprint, never a package asset
 pc/launcher.source.sha256

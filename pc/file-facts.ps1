@@ -28,7 +28,7 @@ try {
         if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
             $rec.exists = $true
             $rec.size = (Get-Item -LiteralPath $path).Length
-            $rec.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $rec.sha256 = Get-MLSha256 $path
         }
         if ($full) {
             try {

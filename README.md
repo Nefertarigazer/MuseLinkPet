@@ -64,9 +64,9 @@ When `Muse`, a local plugin tool, or the experience library needs human confirma
 
 ### 4. Accessibility-First Executor, Identity v3 & Experience Library
 
-- **Local Executor (`pc/executor-host.py`)**: Loopback-only HTTP listener protected by a random token, request deadlines, user-idle coordination (`user_idle_floor_s`), and a single reentrant input lock. Prefers semantic UI observation (`agent-desktop`) and native UIA before coordinate screenshots (`vm/sem.sh`, `vm/uia.sh`, `vm/seq.sh`, `vm/shot.sh`).
+- **Local Executor**. The C++17 host serves newline-delimited JSON on loopback. A token, a bounded request queue, two deadlines and a reentrant input lock protect desktop actions. It continues to call `agent-desktop` and `uia-helper.ps1`. The launcher can fall back to `pc/executor-host.py`.
 - **Identity v3 & Grants (`vm/muselink_id/`, `pc/muselink-identity.ps1`)**: HMAC-SHA256 request/reply envelopes with separate authentication domains, replay protection, enrollment cards, tiered policy (`whitelist` / `ask-first` / `legacy`), and sealed execution grants.
-- **Shared MCP Plugin (`pc/plugin/mcp_server.py`)**: Exposes semantic, UIA, batch, screenshot, and experience tools over stdio MCP with per-application user consent and `Muse` input priority.
+- **Shared MCP Plugin**. The stdio service provides 14 base tools for semantic actions, UIA, batches, screenshots and user cards, plus optional experience tools. The existing per-application consent gate and `Muse` input priority also apply when the service connects to the native executor.
 - **Experience Library (`pc/explib/`, `library/`)**: Captures drafts from verified execution traces, ranks local and public recipes with CJK-aware matching, and batches 5 verified local entries per consent prompt (`Share` or `Decline (don't ask again)`).
 
 ## Architecture
@@ -85,12 +85,17 @@ Linux / Muse                         Windows / user desktop
 
 Details of every layer live in [docs/architecture.en.md](docs/architecture.en.md) and [docs/protocol.en.md](docs/protocol.en.md).
 
+The native core has three components. The executor drains stdout and stderr concurrently and reclaims child processes with a Windows Job Object or a Linux process group. The VM identity router authenticates the original signed text before parsing it and recovers committed deliveries on startup. The mailbox index uses the SQLite C API, WAL, FTS5 trigram search and a shadow rebuild. Build commands and measured results are in the [native core guide](core/README.md).
+
+The SSH transport pins the PC host key and authenticates clients with Ed25519. The application protocol uses HMAC-SHA256 over the exact UTF-8 request and reply text in two separate domains. The local registry and grants use a third HMAC-SHA256 domain over canonical JSON.
+
 ## Directory layout
 
 | Directory | Contents |
 | --- | --- |
 | `pc/` | Windows executor, clients, cards, mailbox & desktop pet UI, MCP plugin, and experience library |
 | `vm/` | Linux channel, operation entry points, identity v3, hooks, and resident release bridge |
+| `core/` | C++17 executor, VM identity router with delivery recovery, and native SQLite mailbox index |
 | `config/` | Single site configuration template and standing orders template |
 | `library/` | Public CC0 experience JSON entries and SHA-256 index |
 | `spec/` | Experience JSON schema and shared i18n / identity test vectors |

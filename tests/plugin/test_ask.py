@@ -112,9 +112,13 @@ $script:ProbeTimer.Start()
         answer = ask.notify_user("codex", "Notice", expires_in=10, base=self.base)
         path = self.base / "popup-probe.json"
         deadline = time.monotonic() + 15
-        while not path.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertTrue(path.exists(), "popup launch wrapper did not start WinForms")
-        probe = json.loads(path.read_text(encoding="utf-8-sig"))
+        while time.monotonic() < deadline:
+            try:
+                probe = json.loads(path.read_text(encoding="utf-8-sig"))
+                break
+            except (OSError, ValueError):
+                time.sleep(0.1)
+        else:
+            self.fail("popup launch wrapper did not publish a readable WinForms probe")
         self.assertEqual(probe, dict(visible=True, silent=True, ringing=False, req=answer["req_id"]))
         self.complete(answer["req_id"], "pet_done", "")

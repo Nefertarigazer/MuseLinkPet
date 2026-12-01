@@ -104,6 +104,6 @@ int main(int argc, char **argv) {
         auto msg = std::string(e.what());
         return Finish(
             Obj{{"ok", false}, {"error", msg == "busy" ? "busy" : "index_failed"}, {"message", msg}},
-            msg == "busy" ? 10 : 30);
+            msg == "busy" ? 3 : 30);
     }
 }

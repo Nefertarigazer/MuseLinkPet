@@ -20,4 +20,11 @@ export ML_VM_DIR ML_BRIDGE_HOME PC_TOOL_DIR PC_BRIDGE_DIR
 export MUSELINK_ID_HOME="${MUSELINK_ID_HOME:-$ML_VM_HOME/.config/muselink/identity}"
 export MUSELINK_POLICY="${MUSELINK_POLICY:-$ML_VM_HOME/.config/muselink/policy.json}"
 export PYTHONPATH="$ML_VM_DIR${PYTHONPATH:+:$PYTHONPATH}"
+native="${MUSELINK_ID_CORE_BIN:-$MUSELINK_VM_DIR/../core/build/muselink-id-core}"
+case "${1:-}" in
+  route|sign-reply|recover)
+    if [ "${MUSELINK_ID_ENGINE:-native}" != python ] && [ -f "$native" ] && [ -x "$native" ]; then
+      exec "$native" "$@"
+    fi ;;
+esac
 exec python3 -m muselink_id.cli "$@"
