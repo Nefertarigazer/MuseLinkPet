@@ -2,7 +2,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <shellapi.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -52,17 +51,6 @@ void BootSockets() {
     static Winsock runtime;
     if (!runtime.ok)
         throw std::runtime_error("WSAStartup");
-}
-std::string Utf8(const wchar_t *s) {
-    const auto n =
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1)
-        return {};
-    std::string buffer(static_cast<size_t>(n), '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, buffer.data(), n, nullptr, nullptr))
-        return {};
-    buffer.pop_back();
-    return buffer;
 }
 struct MutexTraits {
     using Type = HANDLE;
@@ -191,22 +179,8 @@ std::string Trim(std::string text) {
         return {};
     return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
-std::string Env(const char *name) {
-#ifdef _WIN32
-    const auto key = Wide(name);
-    const auto len = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
-    if (!len)
-        return {};
-    std::wstring buf(len, L'\0');
-    return GetEnvironmentVariableW(key.c_str(), buf.data(), len) < len ? Utf8(buf.c_str())
-                                                                       : std::string{};
-#else
-    const char *value = std::getenv(name);
-    return value ? value : "";
-#endif
-}
 Json Locale(const fs::path &root) {
-    auto system = Env("MUSELINK_LOCALE");
+    auto system = Environment("MUSELINK_LOCALE");
 #ifdef _WIN32
     if (system.empty()) {
         ULONG count = 0, size = 0;
@@ -293,7 +267,7 @@ std::string SafeJob(std::string_view tag, std::string_view secret, const std::st
 ExecutorConfig ExecutorConfig::Load(const fs::path &root) {
     ExecutorConfig config;
     config.tool_dir = root;
-    auto appdata = Env("APPDATA");
+    auto appdata = Environment("APPDATA");
 #ifdef _WIN32
     if (!appdata.empty())
         config.agent_desktop_exe =
@@ -836,43 +810,6 @@ ExecutorReply CallExecutor(const ExecutorConfig &config, Json request) {
     }
     request["token"] = std::move(token);
     return ExchangeExecutor(config.port, request, static_cast<int64_t>((seconds + 15) * 1000));
-}
-Args NativeArgs(int argc, char **argv) {
-#ifdef _WIN32
-    (void)argc;
-    (void)argv;
-    int n = 0;
-    struct LocalArgs {
-        wchar_t **ptr;
-        ~LocalArgs() {
-            if (ptr)
-                LocalFree(ptr);
-        }
-    };
-    LocalArgs args{CommandLineToArgvW(GetCommandLineW(), &n)};
-    if (!args.ptr)
-        throw std::runtime_error("CommandLineToArgvW");
-    Args result;
-    for (int i = 0; i < n; ++i)
-        result.push_back(Utf8(args.ptr[i]));
-    return result;
-#else
-    return Args(argv, argv + argc);
-#endif
-}
-fs::path DefaultToolDir(const std::string &argv0) {
-#ifdef _WIN32
-    std::wstring buffer(32768, L'\0');
-    auto n = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (n && n < buffer.size())
-        return fs::path(buffer.substr(0, n)).parent_path();
-#else
-    std::error_code ec;
-    auto binary = fs::read_symlink("/proc/self/exe", ec);
-    if (!ec)
-        return binary.parent_path();
-#endif
-    return fs::absolute(fs::u8path(argv0)).parent_path();
 }
 void ConfigureAgentDesktopHome(const ExecutorConfig &config) {
     if (config.agent_desktop_home.empty())

@@ -34,7 +34,5 @@ class ExecutorServer {
 };
 ExecutorReply CallExecutor(const ExecutorConfig &config, Json request);
 ExecutorReply ExchangeExecutor(uint16_t port, const Json &request, int64_t timeout_ms);
-Args NativeArgs(int argc, char **argv);
-fs::path DefaultToolDir(const std::string &argv0);
 void ConfigureAgentDesktopHome(const ExecutorConfig &config);
 } // namespace muselink
