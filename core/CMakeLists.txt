@@ -82,6 +82,11 @@ target_link_libraries(muselink_identity PUBLIC muselink_common ${muselink_sqlite
 add_executable(muselink-id-core src/apps/muselink_id_core_main.cpp)
 target_link_libraries(muselink-id-core PRIVATE muselink_identity)
 
+add_library(muselink_mlindex STATIC src/mlindex/mailbox_indexer.cpp)
+target_link_libraries(muselink_mlindex PUBLIC muselink_common ${muselink_sqlite})
+add_executable(mlindex-core src/apps/mlindex_cli_main.cpp)
+target_link_libraries(mlindex-core PRIVATE muselink_mlindex)
+
 if(MUSELINK_BUILD_TESTS)
   enable_testing()
   find_package(GTest QUIET)
@@ -113,4 +118,5 @@ if(MUSELINK_BUILD_TESTS)
   muselink_test(test_identity_crash_recovery muselink_identity)
   target_link_libraries(test_identity_crash_recovery PRIVATE muselink_executor)
   add_dependencies(test_identity_crash_recovery muselink-id-core)
+  muselink_test(test_mlindex_fts5 muselink_mlindex)
 endif()
