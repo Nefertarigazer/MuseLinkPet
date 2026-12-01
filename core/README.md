@@ -1,0 +1,33 @@
+# MuseLink C++17 内核实施与验收记录
+
+工作分支为 **codex/cpp17-core**，改造起点为 **35a2333**。验收以相邻 MuseLinkPet-rebuild-docs 目录的 README-MuseLink-goal.md 中的 A 版和 02-muselink-cpp17-core-blueprint.md 第 8 章为准。每一阶段在工作区实现、编译、测试并单独提交，再开始下一阶段。可从本页和 git log 恢复工作。
+
+## 当前交接点
+
+| 阶段 | 文件任务 | 验收内容 | 当前记录 |
+| --- | --- | --- | --- |
+| 1 公共底座 | 01、03–09、28 | 严格 JSON、OpenSSL 固定向量、原子文件、私有权限、NTFS 路径 | Windows MSVC 19.29、Linux GCC 13.3 Release 均已编译。两端 CTest 均 1/1 套通过，含 5 个 GoogleTest 用例 |
+| 2 执行器 | 10–19、29 | 本机单实例、空闲仲裁、受控子进程、双管道、进程树回收、双截止、三态、9 类请求 | 待实现。先检验管道洪泛和父子孙回收，再检验语义与网络门禁 |
+| 3 身份路由 | 20–24、30 | 三域原文认证、封印、策略、持久投递意图、启动扫描 | 待实现。需要检验 COMMIT 后崩溃、工作文件已被消费者取走后的重启、重复与冲突 |
+| 4 信箱检索 | 25–27、31 | SQLite WAL、FTS5 trigram、短词查询、增量、影子重建、只读连接 | 待实现。先核对真实 UI 查询所用表结构，再以合成信箱复核旧读者 |
+| 5 外围与基准 | 02、32–36 | 启动与回退、完整回归、14 工具 MCP 和授权门禁、新旧进程基准、Linux ASan | 待实现。常驻内存、延迟和吞吐均待测量 |
+
+## 源码契约与实现决定
+
+- PC 仅监听回环地址。VM 管理身份密钥和授权。执行器继续使用已安装的 agent-desktop 与 uia-helper.ps1。现有 Python、PowerShell、UI、MCP、桌宠和信箱均有现役调用者。
+- 当前 Python 宿主版本为 4.2.0。它已实现 phase 并把短语写入事件的 text 字段。info 已在 out 内发布 locale。原生实现还需发布顶层 locale，保留内层字段及桌宠读取的事件格式。
+- 当前 Python 路由已有每封信重投时的恢复逻辑，磁盘标记为 seen.route 的 staged: 前缀。原生实现在此基础上增加 delivery_intents 和全局启动扫描，并需兼容现有数据库。
+- 当前项目的示例策略在 config/muselink.site.example.json 的 policy 节。信箱 UI 直接查询 Python 索引 schema v2，不能只按蓝图的展示列建立同名数据库。
+- pc/plugin/mcp_server.py 已提供 stdio MCP 与工具枚举，pc/plugin/gate.py 负责注册、按应用授权、Muse 优先级及审计。阶段 5 需以真实 MCP 握手、工具枚举及现有门禁回归核实 A 版要求。
+
+## 阶段 1 运行记录
+
+Windows 使用本机 VS 2019 x64 的 MSVC、Ninja，以及 Anaconda Library 目录的 OpenSSL、SQLite3、GoogleTest。Visual Studio 的 MSBuild 在查询 VCTargetsPath 时异常，已改用同一编译器的 Ninja 生成器。SQLite 探测实际建了内存中的 FTS5 trigram 表。Windows 最近一次在私有文件和文件锁用例加入后运行 CTest，1/1 套通过。
+
+Ubuntu 24.04 运行在 WSL2。系统已有 GCC 和 GoogleTest，缺少 OpenSSL、SQLite 的开发头文件。已将发行版开发包校验 SHA-256 并解包到 /tmp/mlcore-deps，链接现有系统运行库。Linux 构建目录为 /tmp/mlcore-build，Windows 构建目录为 core/build。
+
+阶段 1 额外修复与验证包括非法原始 UTF-8 拒绝、按码点截断、私有临时文件创建时即限制访问、相同文件锁的互斥检验。后续编译失败或测试中断应从本页最后一项已通过的门槛继续。
+
+## 基准数据
+
+待阶段 5 填入本机 Windows 工作集、可用的私有字节数、Linux RSS、采样次数和新旧基线。目标文件中的历史行数、单测计数及 SSH 时延需与本轮新测数据分别注明来源。
