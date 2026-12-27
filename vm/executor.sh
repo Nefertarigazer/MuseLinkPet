@@ -11,7 +11,9 @@
 #       executing it - check state before any retry).
 set -u
 . "$(dirname "$0")/lib/muselink-common.sh" || exit 2
-"$ML_VM_DIR/pc-master.sh" ensure >/dev/null || { echo '{"ok":false,"status":"unknown","out":"no ssh master"}'; exit 2; }
+if ! ml_transport_prepare >/dev/null 2>&1; then
+  echo '{"ok":false,"status":"unknown","out":"transport unavailable"}'; exit 2
+fi
 
 KIND="${1:-}"
 [ -n "$KIND" ] || { echo "usage: executor.sh ping|info|ad|script|shell|raw ..." >&2; exit 3; }
@@ -47,8 +49,8 @@ PYEOF
 )"
 fi
 
-# Wall clock for the whole SSH call = the request's own budget + slack, so the
-# VM never kills a call the PC host is still allowed to finish.
+# Wall clock for the whole transport call = the request's own budget + slack,
+# so the VM never kills a call the PC host is still allowed to finish.
 REQ_TIMEOUT="$(printf '%s' "$JSON" | python3 -c 'import json,sys
 try: print(int(float(json.load(sys.stdin).get("timeout", 60))))
 except Exception: print(60)')"
@@ -61,9 +63,9 @@ run() {
   # cmd.exe caps a command line at 8191 chars: small requests ride in argv
   # (the proven path), large ones go through stdin.
   if [ "${#B64}" -le 7000 ]; then
-    timeout "$VM_TIMEOUT" ssh "${ML_SSH_OPTS[@]}" "$ML_TARGET" "$CALL $B64" </dev/null
+    timeout "$VM_TIMEOUT" "$ML_VM_DIR/pc.sh" ssh "$CALL $B64" </dev/null
   else
-    printf '%s' "$JSON" | timeout "$VM_TIMEOUT" ssh "${ML_SSH_OPTS[@]}" "$ML_TARGET" "$CALL -"
+    printf '%s' "$JSON" | timeout "$VM_TIMEOUT" "$ML_VM_DIR/pc.sh" ssh "$CALL -"
   fi
 }
 
@@ -78,7 +80,7 @@ if [ $RC -eq 124 ]; then
   OUT='{"ok":false,"status":"unknown","out":"{\"status\":\"unknown\",\"error\":\"VM_TIMEOUT\"}"}'
   RC=4
 elif [ $RC -ne 0 ] && [ $RC -ne 1 ] && [ $RC -ne 2 ] && [ $RC -ne 3 ] && [ $RC -ne 4 ]; then
-  # ssh itself failed (255 etc.): we cannot know whether the request ran
+  # the transport itself failed (255 etc.): we cannot know whether the request ran
   OUT="${OUT:-}"
   [ -n "$OUT" ] || OUT='{"ok":false,"status":"unknown","out":"{\"status\":\"unknown\",\"error\":\"TRANSPORT\"}"}'
   RC=4

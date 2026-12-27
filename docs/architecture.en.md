@@ -10,7 +10,7 @@ The overall code map is in README. Contract fields live in [protocol.en.md](prot
 
 ## 1 Channel
 
-`vm/pc.sh` and `lib/muselink-common.sh` unify SSH parameters, the target account, the host fingerprint, file transfer and short waits; `pc-master.sh` provides ensure/check/down. `ts-connect.py` can attach to a CONNECT proxy in the runtime environment, and a direct tailnet connection also works. ControlMaster/ControlPersist reuse the connection, and it is rebuilt from the same configuration after it fails.
+`vm/pc.sh`, `lib/muselink-common.sh` and `lib/muselink-transport.sh` (the bundled SSH/scp adapter) unify SSH parameters, the target account, the host fingerprint, file transfer and short waits; `pc-master.sh` provides ensure/check/down. `ts-connect.py` can attach to a CONNECT proxy in the runtime environment, and a direct tailnet connection also works. ControlMaster/ControlPersist reuse the connection, and it is rebuilt from the same configuration after it fails.
 
 Measured on 2026-11-08: the persistent SSH approach gave P50 1114 ms and P95 1202 ms over 10 samples; the same master over HTTP port forwarding gave P50 2420 ms and P95 2611 ms, so SSH exec was chosen. Direct tailnet HTTP failed 10 times and Tailscale Serve failed 6 times, while the same proxy returned an SSH banner on port 22. The whole channel needs only SSH (port 22).
 

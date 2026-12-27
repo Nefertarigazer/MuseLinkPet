@@ -193,7 +193,7 @@ Record the commit, command, result, log or screenshot for each item. When someth
 | Item | What it verifies |
 | --- | --- |
 | Consistency | The PC and VM manifests all match, the install preview shows matching configuration, and every process command line comes from the tool directory and the chosen VM tree |
-| Channel | pc-master.sh ensure, executor.sh ping and ad list-windows complete a round trip |
+| Channel | executor.sh ping and ad list-windows complete a round trip through the configured transport |
 | Operation layer | sem observe/resolve, uia locate, one inspected seq job, and a shot screenshot |
 | Cards and bus | A choice card's answer reaches the main path, a no-wait card is delivered by the fallback, a short-expiry card closes and reports expired; the local task wait completes, and the web channel completes as needed |
 | Bridge | A signed ping from an enrolled agent gets an interim and a final reply, and Check collects them again; a test release is handled by the resident service alone, and the legacy-name compatibility entrance outputs the normalized type |

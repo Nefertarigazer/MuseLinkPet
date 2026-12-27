@@ -81,7 +81,7 @@ ensure_env()
 HOME = os.environ.get("ML_VM_HOME") or os.path.expanduser("~")
 BRIDGE = os.environ["ML_BRIDGE_HOME"]
 PC_TOOL_DIR = os.environ["PC_TOOL_DIR"]
-LONGLINK = os.environ.get("MUSE_LONGLINK") or os.path.join(HOME, "workspace/tools/bin/longlink")
+PC_SH = f"{VM_DIR}/pc.sh"
 REPLY = f"{VM_DIR}/bridge/muse-bridge-reply.sh"
 POPUP_ASK = f"{VM_DIR}/popup-ask.sh"
 VERSION_RX = re.compile(r"^\d+\.\d+\.\d+$")
@@ -206,7 +206,7 @@ def psq(s):
 
 
 def pc_ps(code, timeout=120):
-    return run([LONGLINK, "run", "legion", "--", code], timeout=timeout)
+    return run([PC_SH, "ps", code], timeout=timeout)
 
 
 def pc_put_json(obj, name):
@@ -216,7 +216,7 @@ def pc_put_json(obj, name):
         local = f.name
     try:
         fwd = PC_TOOL_DIR.replace("\\", "/") + "/" + name
-        rc, out, err = run([LONGLINK, "put", "legion", local, fwd], timeout=120)
+        rc, out, err = run([PC_SH, "scp-to", local, fwd], timeout=120)
         if rc != 0:
             raise Refuse("pc_io", f"could not stage {name} on the PC: {(err or out).strip()[:200]}")
     finally:
@@ -498,7 +498,7 @@ def main():
         # a status.txt left by an earlier run must not be read as this run's
         pc_ps(f"Remove-Item -LiteralPath {psq(PC_TOOL_DIR + chr(92) + 'upload-work' + chr(92) + 'status.txt')} "
               "-Force -ErrorAction SilentlyContinue", timeout=60)
-        rc, out, err = run([LONGLINK, "run", "legion", "--", "schtasks /Run /TN bridge-publish-upload"], timeout=60)
+        rc, out, err = run([PC_SH, "ssh", "schtasks /Run /TN bridge-publish-upload"], timeout=60)
         if rc != 0:
             raise Refuse("upload", f"could not start the upload task: {(out + err).strip()[:200]}")
         names = " ".join(n for n, _, _, _ in files)

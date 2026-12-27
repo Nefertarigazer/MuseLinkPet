@@ -55,4 +55,55 @@ check "inflight absent" "$(ml_inflight_get NOPE)" ""
 case " ${ML_SSH_OPTS[*]} " in *"StrictHostKeyChecking=yes"*) r=ok ;; *) r=bad ;; esac; check "host key pinned" "$r" ok
 case " ${ML_SSH_OPTS[*]} " in *"ControlMaster=auto"*) r=ok ;; *) r=bad ;; esac;     check "mux on" "$r" ok
 case " ${ML_SSH_BASE[*]} " in *"ControlMaster"*) r=bad ;; *) r=ok ;; esac;          check "base has no mux" "$r" ok
+check "public transport name" "$(ml_transport_name)" "ssh"
+
+# Public tree: generic SSH/scp path works with no private transport binary
+# present, and never looks for one.
+mkdir -p "$T/bin"
+cat > "$T/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_SSH_LOG"
+printf '%s\n' "${@: -1}" >> "$FAKE_SSH_LAST_LOG"
+exit 0
+EOF
+cat > "$T/bin/scp" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_SCP_LOG"
+exit 0
+EOF
+fake_ll='long''link'
+cat > "$T/bin/$fake_ll" <<'EOF'
+#!/usr/bin/env bash
+printf 'called\n' >> "$FAKE_LL_LOG"
+exit 99
+EOF
+chmod +x "$T/bin/ssh" "$T/bin/scp" "$T/bin/$fake_ll"
+: > "$T/ssh.log"; : > "$T/ssh.last"; : > "$T/scp.log"; rm -f "$T/ll.log"
+(
+  export PATH="$T/bin:$PATH"
+  export FAKE_SSH_LOG="$T/ssh.log" FAKE_SSH_LAST_LOG="$T/ssh.last"
+  export FAKE_SCP_LOG="$T/scp.log" FAKE_LL_LOG="$T/ll.log"
+  ml_transport_prepare >/dev/null 2>&1 || exit 10
+  ml_ssh "echo hi" || exit 11
+  ml_ps "Get-Date" || exit 12
+  ml_scp_to "$T/local.txt" "C:/Users/winuser/muselink/x.txt" || exit 13
+  ml_scp_from "C:/Users/winuser/muselink/x.txt" "$T/back.txt" || exit 14
+  ml_ps_file wait-popup.ps1 -ReqId req_1 -TimeoutSeconds 25 || exit 15
+)
+r=$?
+check "public transport calls" "$r" 0
+grep -q "$PC_USER@$PC_HOST" "$T/ssh.log" && r=ok || r=bad; check "ssh target" "$r" ok
+grep -q 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' "$T/ssh.log" && r=ok || r=bad; check "ps encoded" "$r" ok
+dec="$(python - "$T/ssh.last" <<'EOF'
+import base64, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+s = [x for x in lines if 'EncodedCommand' in x][-1]
+print(base64.b64decode(s.rsplit(' ', 1)[-1]).decode('utf-16-le'))
+EOF
+)"
+check "ps code roundtrip" "$dec" "Get-Date"
+check "ps_file command" "$(tail -n 1 "$T/ssh.last")" 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\winuser\muselink\wait-popup.ps1" -ReqId req_1 -TimeoutSeconds 25'
+case "$(cat "$T/scp.log")" in *"$PC_USER@$PC_HOST:C:/Users/winuser/muselink/x.txt"*) r=ok ;; *) r=bad ;; esac
+check "scp uses ssh target" "$r" ok
+[ ! -e "$T/ll.log" ] && r=ok || r=bad; check "public path never invokes private transport" "$r" ok
 [ "$fail" -eq 0 ] && echo "ALL PASS" || { echo "FAILED $fail"; exit 1; }

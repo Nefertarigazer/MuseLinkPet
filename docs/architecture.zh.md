@@ -10,7 +10,7 @@
 
 ## 1 通道
 
-`vm/pc.sh` 与 `lib/muselink-common.sh` 统一 SSH 参数、目标账户、主机指纹、文件传输和短等待；`pc-master.sh` 提供 ensure/check/down。可通过 `ts-connect.py` 接入运行环境 CONNECT 代理，也可使用直接 tailnet 连接。ControlMaster/ControlPersist 复用连接，失效后按同一配置重建。
+`vm/pc.sh`、`lib/muselink-common.sh` 与 `lib/muselink-transport.sh`（随包提供的 SSH/scp 适配器）统一 SSH 参数、目标账户、主机指纹、文件传输和短等待；`pc-master.sh` 提供 ensure/check/down。可通过 `ts-connect.py` 接入运行环境 CONNECT 代理，也可使用直接 tailnet 连接。ControlMaster/ControlPersist 复用连接，失效后按同一配置重建。
 
 2026-11-08 对照实测：SSH 长连接方案 10 样本 P50 1114 ms、P95 1202 ms；同一 master 经 HTTP 端口转发 P50 2420 ms、P95 2611 ms，因此采用 SSH exec。直连 tailnet HTTP 10 次和 Tailscale Serve 6 次未通，而同一代理对 22 端口能返回 SSH banner。整个通道只需要 SSH（22 端口）。
 

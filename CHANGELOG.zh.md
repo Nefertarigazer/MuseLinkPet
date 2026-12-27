@@ -1,8 +1,12 @@
 [English](CHANGELOG.md) | 中文
 
 # 变更记录
-## 发版流水线：冻结清单契约与 PC 传输对齐
-- `publish-release.py` 在翻转清单前和公网复核时强制校验冻结的 6 字段 `latest.json` 契约（`version`、`publishedAt`、`url`、`sha256`、`size`、`notes`）；额外字段（如 `setup`）会被拒绝并回滚，安装程序信息只留在回信文本。新增可选 `RELEASE_PAGE_URL` 下载页链接告警、中文 Windows 输出的逐行 UTF-8/GB18030 解码，以及统一的 longlink PC 传输（`MUSE_LONGLINK` 或 `workspace/tools/bin/longlink`）。
+## 传输适配器与业务逻辑分离
+- `vm/lib/muselink-common.sh` 现加载 `vm/lib/muselink-transport.sh`；公开树提供通用 SSH/scp 实现。`vm/pc.sh` 仍是桥服务和发版流水线唯一的 PC 入口，业务状态机、护栏账本、弹窗决策与状态目录均未改动。
+- `vm/executor.sh` 不再依赖 `vm/pc-master.sh` 是否存在；连接复用由传输适配层按需准备，弹窗等待循环也走同一传输层。
+
+## 发版流水线：冻结清单契约与共享 PC 传输
+- `publish-release.py` 在翻转清单前和公网复核时强制校验冻结的 6 字段 `latest.json` 契约（`version`、`publishedAt`、`url`、`sha256`、`size`、`notes`）；额外字段（如 `setup`）会被拒绝并回滚，安装程序信息只留在回信文本。新增可选 `RELEASE_PAGE_URL` 下载页链接告警、中文 Windows 输出的逐行 UTF-8/GB18030 解码，以及经共享 `vm/pc.sh` 入口的 PC 传输。
 - 文档与配置：站点示例、安装指南与协议补记冻结清单契约和可选 `RELEASE_PAGE_URL`；发布清单从单一候选提交重新生成。
 
 ## 防误触审查、确证拦截弹窗与长任务交接

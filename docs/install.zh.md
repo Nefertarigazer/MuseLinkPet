@@ -193,7 +193,7 @@ PC 对清单的每行分出 64 位哈希和相对路径，用 `Get-FileHash -Lit
 | 项 | 验什么 |
 | --- | --- |
 | 一致性 | PC/VM 清单全部相符，安装预览配置一致，进程命令行都来自工具目录与所选 VM 树 |
-| 通道 | pc-master.sh ensure、executor.sh ping、ad list-windows 能往返 |
+| 通道 | 经配置的传输层，executor.sh ping、ad list-windows 能往返 |
 | 操作层 | sem observe/resolve、uia locate、一次经查验的 seq 作业、shot 截图 |
 | 弹窗与总线 | 选择卡主路收到答案，no-wait 卡由兜底送达，短到期卡关闭并报 expired；本机任务等待走通，网页通道按需走通 |
 | 桥 | 登记代理签名 ping 得到中间与终局回信，Check 可续取；测试发版由常驻服务单独处理，旧名兼容入口输出归一类型 |

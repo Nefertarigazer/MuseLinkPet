@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# muselink-common.sh - shared configuration and SSH helpers for every VM-side
-# MuseLink script. Source it, never execute it:
+# muselink-common.sh - shared configuration and transport-independent helpers
+# for every VM-side MuseLink script. Source it, never execute it:
 #     . "$(dirname "$0")/lib/muselink-common.sh" || exit 2
 #
 # Site values (PC address, user, tool dir, key paths ...) live in ONE config
@@ -75,28 +75,24 @@ ML_PC_FWD="${PC_TOOL_DIR//\\//}"    # C:/Users/x/tool (scp wants forward slashes
 ML_PC_BRIDGE_FWD="${PC_BRIDGE_DIR//\\//}"
 ML_TARGET="$PC_USER@$PC_HOST"
 
-ML_SSH_OPTS=(-i "$SSH_KEY"
-  -o "UserKnownHostsFile=$KNOWN_HOSTS" -o "StrictHostKeyChecking=$HOST_KEY_CHECK"
-  -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes
-  -o ConnectTimeout=20)
-[ -f "$SSH_CONFIG" ] && ML_SSH_OPTS=(-F "$SSH_CONFIG" "${ML_SSH_OPTS[@]}")
-if [ "$USE_TUNNEL" = "1" ]; then
-  ML_SSH_OPTS+=(-o "ProxyCommand=python3 $ML_VM_DIR/ts-connect.py %h %p")
+# The transport implementation is isolated in muselink-transport.sh. The
+# public tree ships the generic SSH/scp adapter; business scripts only call
+# the ml_* transport functions below.
+ML_TRANSPORT_FILE="$ML_LIB_DIR/muselink-transport.sh"
+if [ ! -f "$ML_TRANSPORT_FILE" ]; then
+  echo "muselink: transport adapter not found: $ML_TRANSPORT_FILE" >&2
+  return 2 2>/dev/null || exit 2
 fi
-# ssh keeps the FIRST value it sees for an option, so tools that need their
-# own ControlMaster setting (pc-master.sh) start from ML_SSH_BASE.
-ML_SSH_BASE=("${ML_SSH_OPTS[@]}")
-if [ "$MUX" = "1" ]; then
-  ML_SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=$MUX_SOCK" -o "ControlPersist=$MUX_PERSIST")
-fi
+# shellcheck disable=SC1090
+. "$ML_TRANSPORT_FILE" || {
+  echo "muselink: failed to load transport adapter: $ML_TRANSPORT_FILE" >&2
+  return 2 2>/dev/null || exit 2
+}
 
 # Files created by root-run hooks must stay usable by the agent user.
 ml_fix_owner() { if [ "$(id -u)" = "0" ]; then chown --reference="$ML_VM_HOME" "$@" 2>/dev/null || true; fi; }
 
 # ------------------------------------------------------------------ basics
-ml_ssh()      { ssh "${ML_SSH_OPTS[@]}" "$ML_TARGET" "$@"; }
-ml_scp_to()   { scp -q "${ML_SSH_OPTS[@]}" "$1" "$ML_TARGET:$2"; }   # $2: C:/forward/slash/path
-ml_scp_from() { scp -q "${ML_SSH_OPTS[@]}" "$ML_TARGET:$1" "$2"; }
 ml_pc_path()  { printf '%s\\%s' "$PC_TOOL_DIR" "$1"; }                # backslash path under the tool dir
 ml_pc_fwd()   { printf '%s/%s' "$ML_PC_FWD" "$1"; }
 
@@ -106,21 +102,6 @@ ml_psq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
 # Request / reply ids are restricted to a charset that is inert in bash,
 # cmd.exe and PowerShell alike, so they may appear inside commands.
 ml_valid_id() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,95}$ ]]; }
-
-# Run PowerShell code on the PC without any quoting layer in between: the
-# script travels as -EncodedCommand (base64 of UTF-16LE). Values inside the
-# script must still be PowerShell literals built with ml_psq.
-ml_ps() {
-  local b64
-  b64="$(printf '%s' "$1" | python3 -c 'import sys,base64; print(base64.b64encode(sys.stdin.read().encode("utf-16-le")).decode())')"
-  ml_ssh "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $b64" </dev/null
-}
-
-# Run a tool-dir script with plain, pre-validated arguments.
-ml_ps_file() {
-  local script="$1"; shift
-  ml_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File \"$(ml_pc_path "$script")\" $*" </dev/null
-}
 
 # --------------------------------------------------------- inflight marker
 # One line per KEY=VALUE. Readers parse it with ml_inflight_get and never
@@ -141,16 +122,16 @@ ml_inflight_get() { [ -f "$ML_INFLIGHT" ] && grep -m1 "^$1=" "$ML_INFLIGHT" | cu
 # ml_wait_loop REQ_ID [BUDGET_SEC]
 # Waits for the mailbox answer of REQ_ID with a series of SHORT waits
 # (wait-popup.ps1 -TimeoutSeconds $WAIT_POLL_SEC), retrying transport errors
-# with backoff. One long-held SSH session used to break after ~50 s through
-# the Muse tunnel; short waits sidestep that, and the loop's exit is what
-# wakes Muse. Prints the final wait-popup output.
+# with backoff. One long-held transport session used to break after ~50 s
+# through the Muse tunnel; short waits sidestep that, and the loop's exit is
+# what wakes Muse. Prints the final wait-popup output.
 # Returns 0 DONE, 3 claimed by the fallback / mismatch, 1 error, 124 budget used up.
 ml_wait_loop() {
   local req="$1" budget="${2:-3600}" t0 backoff=2 out
   ml_valid_id "$req" || { echo "STATUS:ERROR bad_reqid"; return 1; }
   t0=$(date +%s)
   while :; do
-    out="$(ml_ssh "powershell -NoProfile -ExecutionPolicy Bypass -File \"$(ml_pc_path wait-popup.ps1)\" -ReqId $req -TimeoutSeconds $WAIT_POLL_SEC" </dev/null 2>&1 | tr -d '\r')"
+    out="$(ml_ps_file wait-popup.ps1 -ReqId "$req" -TimeoutSeconds "$WAIT_POLL_SEC" 2>&1 | tr -d '\r')"
     case "$out" in
       *STATUS:DONE*) printf '%s\n' "$out"; return 0 ;;
       *STATUS:ALREADY_CLAIMED*|*STATUS:REQ_MISMATCH*) printf '%s\n' "$out"; return 3 ;;

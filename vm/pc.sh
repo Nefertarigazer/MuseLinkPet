@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# pc.sh - the standard SSH / scp entry point from the Muse VM to the PC
+# pc.sh - the standard PC command/file entry point from the Muse VM to the PC.
+# The active transport comes from lib/muselink-transport.sh; business scripts
+# and the bridge service/release pipeline all call this entry point.
 # Legacy command wrappers in vm/compat/ forward here.
-#   pc.sh ssh "<remote command>"          run a command (remote shell: cmd.exe)
-#   pc.sh ps  "<PowerShell code>"         run PowerShell via -EncodedCommand
+#   pc.sh ssh "<remote command>"          run a remote command
+#   pc.sh ps  "<PowerShell code>"         run PowerShell code
 #   pc.sh scp-to   <local> <remote path>  remote path with FORWARD slashes
 #   pc.sh scp-from <remote path> <local>
-# All options (key, known_hosts, keepalive, tunnel proxy, connection reuse)
-# come from lib/muselink-common.sh. ServerAlive*: a silently dropped proxied
-# connection otherwise leaves ssh blocked on a half-open socket.
+# Transport options live in lib/muselink-common.sh and
+# lib/muselink-transport.sh.
 set -u
 . "$(dirname "$0")/lib/muselink-common.sh" || exit 2
 case "${1:-}" in

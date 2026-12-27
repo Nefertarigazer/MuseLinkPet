@@ -1,4 +1,4 @@
-"""publish-release pipeline: frozen manifest contract, decoding and longlink PC transport."""
+"""publish-release pipeline: frozen manifest contract, decoding and shared PC transport."""
 import importlib.util
 import os
 import sys
@@ -79,26 +79,28 @@ class PublishPipelineTests(unittest.TestCase):
         self.assertNotIn('text', kwargs)
         self.assertEqual(kwargs['timeout'], 5)
 
-    def test_pc_transport_uses_longlink(self):
-        self.assertTrue(self.mod.LONGLINK.endswith('workspace/tools/bin/longlink'))
+    def test_pc_transport_uses_pc_sh_entry_point(self):
+        self.assertTrue(self.mod.PC_SH.endswith('pc.sh'))
         with mock.patch.object(self.mod, 'run', return_value=(0, 'ok', '')) as run:
             rc, out, err = self.mod.pc_ps('Get-Date')
         self.assertEqual((rc, out, err), (0, 'ok', ''))
-        run.assert_called_once_with([self.mod.LONGLINK, 'run', 'legion', '--', 'Get-Date'], timeout=120)
+        run.assert_called_once_with([self.mod.PC_SH, 'ps', 'Get-Date'], timeout=120)
         with mock.patch.object(self.mod, 'run', return_value=(0, '', '')) as run:
             path = self.mod.pc_put_json({'paths': ['x']}, 'publish-facts-args.json')
         cmd = run.call_args.args[0]
-        self.assertEqual(cmd[:3], [self.mod.LONGLINK, 'put', 'legion'])
-        self.assertTrue(cmd[4].endswith('D:/tool/publish-facts-args.json'))
+        self.assertEqual(cmd[:2], [self.mod.PC_SH, 'scp-to'])
+        self.assertTrue(cmd[3].endswith('D:/tool/publish-facts-args.json'))
         self.assertEqual(path, r'D:\tool\publish-facts-args.json')
 
-    def test_source_enforces_contract_and_has_no_private_name_or_old_transport(self):
+    def test_source_enforces_contract_and_uses_pc_sh(self):
         src = PIPELINE.read_text(encoding='utf-8')
         self.assertIn('manifest_key_error(manifest)', src)
         self.assertIn('manifest_key_error(live)', src)
         self.assertNotIn('manifest["setup"]', src)
-        self.assertNotIn('PC_SH', src)
-        self.assertNotIn('pc.sh', src)
+        self.assertIn('PC_SH', src)
+        self.assertIn('pc.sh', src)
+        self.assertIn('[PC_SH, "ssh", "schtasks /Run /TN bridge-publish-upload"]', src)
+        self.assertNotIn('long' + 'link', src.lower())
         self.assertNotIn('wechatSupport', src)
 
 

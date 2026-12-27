@@ -1,8 +1,12 @@
 English | [中文](CHANGELOG.zh.md)
 
 # Changelog
-## Release pipeline: frozen manifest contract and PC transport alignment
-- `publish-release.py` now enforces the frozen six-field `latest.json` contract (`version`, `publishedAt`, `url`, `sha256`, `size`, `notes`) before flipping and on public read-back; extra fields such as `setup` are refused and trigger rollback, while installer details remain in the reply text. Added an optional `RELEASE_PAGE_URL` download-page warning, per-line UTF-8/GB18030 decoding for Chinese Windows output, and the shared longlink PC transport (`MUSE_LONGLINK` or `workspace/tools/bin/longlink`).
+## Transport adapter separated from business logic
+- `vm/lib/muselink-common.sh` now loads `vm/lib/muselink-transport.sh`; the public tree ships the generic SSH/scp implementation. `vm/pc.sh` remains the single PC entry point for the bridge service and release pipeline, so the business state machine, guard ledger, popup decisions and state directories are unchanged.
+- `vm/executor.sh` no longer requires `vm/pc-master.sh` to exist; the transport adapter prepares optional connection reuse itself, and the popup wait loop uses the same transport layer.
+
+## Release pipeline: frozen manifest contract and shared PC transport
+- `publish-release.py` now enforces the frozen six-field `latest.json` contract (`version`, `publishedAt`, `url`, `sha256`, `size`, `notes`) before flipping and on public read-back; extra fields such as `setup` are refused and trigger rollback, while installer details remain in the reply text. Added an optional `RELEASE_PAGE_URL` download-page warning, per-line UTF-8/GB18030 decoding for Chinese Windows output, and PC transport through the shared `vm/pc.sh` entry point.
 - Docs and configuration: documented the frozen manifest and optional `RELEASE_PAGE_URL` in the site example, install guides and protocol; release manifests regenerated from the single candidate commit.
 
 ## Fewer review false triggers, confirmed-block popup and long-task handoff
