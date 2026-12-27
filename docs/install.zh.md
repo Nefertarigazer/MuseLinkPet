@@ -210,3 +210,14 @@ PC 对清单的每行分出 64 位哈希和相对路径，用 `Get-FileHash -Lit
 PC 部署备份目录含被覆盖代码、原配置、executor-host 任务 XML 与 manifest.json。回滚时先停止相关进程，按 manifest 还原备份文件，按备份 XML 恢复需要恢复的任务，站点文件也回到与旧运行文件相符的版本，再按旧发布物校验和重启验活。新添代码可按清单识别；不删除信箱、身份、令牌或经验数据。
 
 VM 回滚恢复上一提交的完整代码树、原服务单元和 hook script_path；生成配置使用安装时的 .bak 时间戳备份。身份存储和信箱台账留原位，不用旧身份副本覆盖。回滚后复查通道、签名 ping、等待与服务状态，确认终局继续可取。
+
+## 9 新请求护栏与独立观察器
+
+护栏按安装显式启用：没有 `$ML_BRIDGE_HOME/guard/enabled` 时，邮差、回信与服务保持历史路径。PC 观察器不写信箱传输、身份或台账，只写 `<桥根>\observer\` 下的文件。协议细节见协议第 9 节。
+
+1. **基线与顺序。** 先部署新的 PC/VM 代码，并在受控窗口重启桌宠。启用护栏前用 `python <工具目录>\bridge_watch.py <桥根> ids | Set-Content -Encoding UTF8 -LiteralPath pc_ids.json` 采集现有全部请求号，并把该文件带到 VM（Windows PowerShell 5 里裸 `>` 重定向会写成 UTF-16，而 `guard.py init` 按 `utf-8-sig` 读取会拒绝；必须用 `Set-Content -Encoding UTF8` 或 `cmd /c ... > pc_ids.json`）。基线/held 请求号绝不路由、领取、重跑、告警或自动关单；没有护栏记录的在途旧请求仍走历史回信路径。
+2. **PC 观察器与自启动**（普通用户、交互任务）。先执行一次 `python <工具目录>\bridge_watch.py <桥根> init`（已有基线时拒绝覆盖），再执行 `powershell -File <工具目录>\install\register-tasks.ps1 -ToolDir <工具目录> -BridgeWatchOnly -Apply`，并 `Start-ScheduledTask -TaskName bridge-watch`。任务通常直接运行 `mailbox\.venv\Scripts\pythonw.exe bridge_watch.py <桥根> supervise`（不经 `launcher.exe`，因为 launcher 会立即退出，使任务显示 Ready 而不再受计划程序监督）；venv 缺失时才回退到 `bridge-watch.ps1` 启动同一命令。`pythonw.exe` 是 GUI 子系统无控制台窗口，且任务计划程序持续跟踪该常驻监督进程，重启策略才会生效（999 次、间隔 1 分钟）。监督进程用单实例文件锁保持一个 `daemon`，每 10 秒写心跳，daemon 异常退出或心跳超过 45 秒时弹可见 `watchdog_pc` 告警并重启。健康查询：`python <工具目录>\bridge_watch.py <桥根> health`，`observer_age_s` <= 45 退出 0；否则退出 1 并弹出 `watchdog_pc` 窗口。
+3. **VM 护栏启用**（VM 代码树与服务重启后）：`bash <VM树>/bridge/guard-ctl.sh enable <pc_ids.json>`。它会拒绝重复启用，写 `guard/enabled`，用基线初始化 `guard/state.db` 并检查 `guard health`。巡检在受监督的 `muse-bridge` 服务内每 10 秒运行，不需要新增 systemd 单元。用 `bash <VM树>/bridge/guard-ctl.sh status`、`health` 或 `python3 <VM树>/bridge/guard.py status <req_id>` 查询。
+4. **可见升级。** 请求待核实原因在 PC 上表现为 `MuseLink | <req_id>` 弹窗以及 `-Status`／等待中的 `WATCH:NEEDS_REVIEW ... DO_NOT_RESEND` 输出；在 VM 上表现为 `alerts/<req_id>.txt` 与 `guard.py status`。PC 观察器自身心跳停止时弹 `MuseLink | watchdog_pc`。没有唯一证据时，告警或未知原因绝不改成成功/失败；可在弹窗确认，并按原号核查（`muse-call -Status`／`-Check`、`bridge-reply-status.sh`）。
+5. **停用与回退。** 用 `Stop-ScheduledTask -TaskName bridge-watch` 停止监督；只停用不注销用 `Disable-ScheduledTask -TaskName bridge-watch`；移除任务用 `Unregister-ScheduledTask -TaskName bridge-watch -Confirm:$false`。VM 上 `bash <VM树>/bridge/guard-ctl.sh disable` 把 `guard/enabled` 改名为 `enabled.disabled.<时间戳>`，邮差/回信/服务回到历史路径，但不删除 `guard/state.db` 与回执。需要时按第 8 节恢复代码树。绝不删除 `state.db`、手改 `guard/enabled`、`processed/` 或台账来强造终态。
+6. **边界。** 护栏巡检覆盖 PC 收件、VM 路由、worker/execute 截止、外部探针心跳与结果、流水线崩溃、告警链失效和观察器心跳丢失，但不能改变平台输入审查。网络全断时 PC 仍显示本地截止/弹窗并持久排队，恢复后按原号补达与核对远端可见性和告警，离线期间不承诺即时可见。只有经 `guard/allow-probe` 本地显式启用的固定无害探针才交给外部执行者；任意长活不转交。

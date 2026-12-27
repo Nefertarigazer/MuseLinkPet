@@ -83,37 +83,32 @@ class LinkTests(unittest.TestCase):
         # app binds this method to its in-process MailboxWindow controller.
         with self.assertRaises(ActionError):
             self.actions.open_mailbox('pet/chat')
-        chrome = str(self.tool / 'chrome.exe')
-        Path(chrome).write_bytes(b'')
-        apps = [dict(name='TikTok', browser=chrome, profile='Default', app_id='n' * 32),
-                dict(name='Muse', browser=chrome, profile='Default', app_id='a' * 32),
-                dict(name='Muse', browser=chrome, profile='Profile 4', app_id='b' * 32)]
-        def session(config, installed, popen_ok=True):
-            opener, popen = mock.Mock(return_value=True), mock.Mock()
-            if not popen_ok:
-                popen.side_effect = OSError
-            Actions(self.tool, config, opener=opener, web_apps=lambda: installed, popen=popen).open_session()
-            return opener, popen
-        # 1. the installed Muse app; the configured profile's copy first
-        opener, popen = session({}, apps)
-        self.assertEqual(popen.call_args.args[0], [chrome, '--profile-directory=Default', '--app-id=' + 'a' * 32])
-        self.assertEqual(popen.call_args.kwargs.get('creationflags'), DETACH_FLAGS)
-        opener.assert_not_called()
-        _o, popen = session(dict(session_profile='Profile 4'), apps)
-        self.assertEqual(popen.call_args.args[0][1:], ['--profile-directory=Profile 4', '--app-id=' + 'b' * 32])
-        # 2. no app: the configured browser and profile open the session URL
-        _o, popen = session(dict(session_browser=chrome, session_profile='Profile 4'), apps[:1])
-        self.assertEqual(popen.call_args.args[0], [chrome, '--profile-directory=Profile 4', 'https://muse.ai/'])
-        # 3. nothing configured: the default browser; app launch failure falls through too
-        opener, popen = session({}, [])
-        opener.assert_called_once_with('https://muse.ai/')
-        popen.assert_not_called()
-        opener, _p = session(dict(session_url='https://example.test/chat'), apps, popen_ok=False)
-        opener.assert_called_once_with('https://example.test/chat')
-        for bad in (dict(session_url='file:///secret'), dict(session_browser='chrome.exe'),
-                    dict(session_browser=str(self.tool / 'missing.exe')), dict(session_profile='..\\x')):
-            with self.assertRaises(ActionError):
-                session(bad, [])
+        # open_session delegates to one persistent Session (its lock/cooldown
+        # debounces repeat clicks) and maps outcomes to localized ActionError codes.
+        from pet.session import Uncertain
+        fake = mock.Mock()
+        fake.open.return_value = dict(tier='official', pid=1, hwnd=2)
+        actions = Actions(self.tool, {'session_url': 'https://muse.ai/'}, session=fake)
+        self.assertEqual(actions.open_session(), dict(tier='official', pid=1, hwnd=2))
+        actions.open_session()
+        self.assertEqual(fake.open.call_count, 2)
+        self.assertEqual(fake.open.call_args.args[0], {'session_url': 'https://muse.ai/'})
+        for error, code in ((ValueError('x'), 'invalid_config'), (Uncertain('x'), 'pending'),
+                            (OSError('x'), 'open_failed')):
+            with self.subTest(code=code):
+                fake.open.side_effect = error
+                with self.assertRaises(ActionError) as caught:
+                    actions.open_session()
+                self.assertEqual(caught.exception.code, code)
+                self.assertTrue(str(caught.exception).strip())
+        # Configuration validation rejects bad URLs/browsers/profiles before launch.
+        for bad in (dict(session_url='file:///secret'), dict(session_url='https://example.test/chat'),
+                    dict(session_browser='chrome.exe'), dict(session_browser=str(self.tool / 'missing.exe')),
+                    dict(session_profile='..\\x'), dict(session_profile='Profile 0')):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ActionError) as caught:
+                    Actions(self.tool, bad).open_session()
+                self.assertEqual(caught.exception.code, 'invalid_config')
 
     def _until(self, predicate, seconds=10):
         deadline = time.monotonic() + seconds

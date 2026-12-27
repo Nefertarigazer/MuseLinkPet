@@ -21,6 +21,13 @@
 # would quarantine it anyway); exit non-zero so the caller retries. The
 # ledger keeps the shipped bytes. The seq lock must cover signing too (the
 # seq is inside the signature).
+#
+# Guard mode (new-request fence enabled by $ML_BRIDGE_HOME/guard/enabled):
+# replies are checked against the durable request state, the ledger write is
+# fsynced atomically under a per-request lock, and the reply is recorded as a
+# durable receipt before PC delivery is attempted. A failed delivery keeps the
+# receipt pending for the independent sync service and prints REPLY_RECORDED
+# (not REPLY_SENT). Without the enabled marker the historical path is intact.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/lib/muselink-common.sh" || exit 2
@@ -32,6 +39,8 @@ case "$STATUS" in ok|error|needs-user|info) ;; *) echo "bad status: $STATUS" >&2
 FINAL=true
 [ "$STATUS" = "info" ] && FINAL=false
 case "$MODE" in --interim) FINAL=false ;; --final) FINAL=true ;; "") ;; *) echo "bad flag: $MODE" >&2; exit 2 ;; esac
+GUARDED=0
+[ -f "$ML_BRIDGE_HOME/guard/enabled" ] && GUARDED=1
 
 ARCH="$ML_BRIDGE_HOME/replies"
 mkdir -p "$ARCH"
@@ -64,17 +73,42 @@ except Exception:
     break
   fi
 done
+if [ "$GUARDED" = "1" ]; then
+  GP="$(ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" proto "$REQ_ID" 2>/dev/null || true)"
+  case "$GP" in 1|2|3) PROTO="$GP" ;; esac
+fi
 
-# allocate the next sequence number under a lock (two senders can race:
-# the bridge worker and the release pipeline)
-exec 9>"$ARCH/.seq.lock"
-flock 9
+# Allocate the next sequence number under a lock. Guard mode uses a
+# per-request lock; legacy mode keeps the historical global lock. An id that
+# predates guard enablement (no guard row, e.g. baseline/held or an in-flight
+# legacy request) passes check-reply and keeps the historical delivery path.
+TRACKED=0
+if [ "$GUARDED" = "1" ]; then
+  exec 9>"$ARCH/.$REQ_ID.seq.lock"
+  flock -w 12 9 || { echo "reply lock busy: $REQ_ID" >&2; exit 4; }
+  if ! ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" check-reply "$REQ_ID" "$STATUS"; then
+    echo "reply rejected by guard: $REQ_ID status=$STATUS" >&2
+    flock -u 9
+    exit 4
+  fi
+  if ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" tracked "$REQ_ID" >/dev/null 2>&1; then
+    TRACKED=1
+  fi
+else
+  exec 9>"$ARCH/.seq.lock"
+  flock 9
+fi
 SEQ=1
 for f in "$ARCH/$REQ_ID".[0-9][0-9][0-9].reply.json; do
   [ -e "$f" ] || continue
   n="${f##*/$REQ_ID.}"; n="${n%%.reply.json}"; n=$((10#$n))
   [ "$n" -ge "$SEQ" ] && SEQ=$((n + 1))
 done
+if [ "$SEQ" -gt 999 ]; then
+  echo "reply sequence exhausted: $REQ_ID" >&2
+  flock -u 9
+  exit 4
+fi
 SEQ3="$(printf '%03d' "$SEQ")"
 
 REQ_ID="$REQ_ID" STATUS="$STATUS" TEXTFILE="$TEXTFILE" SEQ="$SEQ" FINAL="$FINAL" PROTO="$PROTO" \
@@ -116,11 +150,43 @@ if [ "$PROTO" -ge 3 ]; then
     fi
   fi
 fi
-cp "$SHIP" "$ARCH/$REQ_ID.$SEQ3.reply.json"
-ml_fix_owner "$ARCH/$REQ_ID.$SEQ3.reply.json"
-flock -u 9
+if [ "$GUARDED" = "1" ] && [ "$TRACKED" = "1" ]; then
+  python3 - "$SHIP" "$ARCH/$REQ_ID.$SEQ3.reply.json" <<'PYEOF'
+import os, sys
+raw = open(sys.argv[1], 'rb').read()
+dst = sys.argv[2]
+tmp = dst + '.tmp.' + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.write(fd, raw)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.replace(tmp, dst)
+PYEOF
+  ml_fix_owner "$ARCH/$REQ_ID.$SEQ3.reply.json"
+  flock -u 9
+  if ! ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" record "$REQ_ID" "$ARCH/$REQ_ID.$SEQ3.reply.json"; then
+    echo "guard record failed: $REQ_ID" >&2
+    exit 4
+  fi
+else
+  cp "$SHIP" "$ARCH/$REQ_ID.$SEQ3.reply.json"
+  ml_fix_owner "$ARCH/$REQ_ID.$SEQ3.reply.json"
+  flock -u 9
+fi
 
 if [ "$PROTO" -ge 2 ]; then NAME="$REQ_ID.$SEQ3.reply.json"; else NAME="$REQ_ID.reply.json"; fi
+if [ "$GUARDED" = "1" ] && [ "$TRACKED" = "1" ]; then
+  OUT="$(timeout 15 bash "$DIR/bridge/transport.sh" receipt "$REQ_ID" "$NAME" "$SHIP" 2>/dev/null | tr -d '\r' || true)"
+  case "$OUT" in
+    outbox|archive)
+      echo "REPLY_SENT req=$REQ_ID seq=$SEQ status=$STATUS final=$FINAL name=$NAME delivery=$OUT" ;;
+    *)
+      echo "REPLY_RECORDED req=$REQ_ID seq=$SEQ status=$STATUS final=$FINAL name=$NAME delivery=${OUT:-pending}" ;;
+  esac
+  exit 0
+fi
 ml_scp_to "$SHIP" "$ML_PC_BRIDGE_FWD/outbox/$NAME.tmp"
 ml_ps "Move-Item -LiteralPath $(ml_psq "$PC_BRIDGE_DIR\\outbox\\$NAME.tmp") -Destination $(ml_psq "$PC_BRIDGE_DIR\\outbox\\$NAME") -Force" >/dev/null
 echo "REPLY_SENT req=$REQ_ID seq=$SEQ status=$STATUS final=$FINAL name=$NAME"

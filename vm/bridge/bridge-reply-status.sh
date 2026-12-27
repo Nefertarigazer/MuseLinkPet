@@ -46,7 +46,8 @@ for id in "$@"; do
     [ -e "$f" ] || continue
     any=1
     read -r seq final status < <(python3 -c 'import json,sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+raw = json.load(open(sys.argv[1], encoding="utf-8"))
+d = json.loads(raw["signed"]) if raw.get("v") == 3 and isinstance(raw.get("signed"), str) else raw
 fin = d.get("final", d.get("status") != "info")
 print(d.get("seq", 0), "final" if fin else "interim", d.get("status", "?"))' "$f")
     if [ "$seq" = "0" ]; then names=("$id.reply.json"); else names=("$(printf '%s.%03d.reply.json' "$id" "$seq")" "$id.reply.json"); fi

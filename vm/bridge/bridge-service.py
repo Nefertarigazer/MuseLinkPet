@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 VM_DIR = os.environ.get("ML_VM_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +61,8 @@ VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,95}$")
 POLL_SECS = 15
 if VM_DIR not in sys.path:
     sys.path.insert(0, VM_DIR)
+if f"{VM_DIR}/bridge" not in sys.path:
+    sys.path.insert(0, f"{VM_DIR}/bridge")
 from muselink_id import current_type  # noqa: E402  retired type names -> current
 WATCHDOG_EVERY = 20          # loops (20 * 15 s = 5 min)
 STALL_SECS = 600             # 10 minutes
@@ -133,18 +136,63 @@ def alert_once(req_id, text):
     log(f"ALERT written for {req_id}")
 
 
+def guard_on():
+    return os.path.isfile(f"{BASE}/guard/enabled")
+
+
+def _guard():
+    bridge_dir = f"{VM_DIR}/bridge"
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+    import guard
+    return guard.Guard(BASE)
+
+
+def _pipeline_heartbeat(g, req_id, stop):
+    while not stop.wait(20):
+        try:
+            g.pulse(req_id)
+        except Exception:
+            pass
+
+
 def process_publish(path, name, req_id):
     working_path = os.path.join(WORKING, name)
+    g = None
+    if guard_on():
+        try:
+            g = _guard()
+        except Exception as e:
+            log(f"guard unavailable for publish {req_id}: {e}")
+            return
     try:
         os.rename(path, working_path)
     except OSError:
         return  # someone else claimed it first
+    if g is not None:
+        try:
+            if not g.pipeline(req_id, working_path):
+                log(f"pipeline {req_id} not started (guard state); kept in working for review")
+                return
+        except Exception as e:
+            log(f"guard pipeline check failed for {req_id}: {e}")
+            return
     log(f"claimed {req_id} for pipeline")
-    send_reply(req_id, "info",
-               "Release request received; the resident pipeline has taken it (version guard, "
-               "hash/size checks on the PC, upload, hash check on the server, manifest flip, "
-               "public check). Expect the final ok/error within ~10 minutes; keep waiting - "
-               "muse-call prints this note and goes on waiting for the final reply.")
+    if not send_reply(req_id, "info",
+                      "Release request received; the resident pipeline has taken it (version guard, "
+                      "hash/size checks on the PC, upload, hash check on the server, manifest flip, "
+                      "public check). Expect the final ok/error within ~10 minutes; keep waiting - "
+                      "muse-call prints this note and goes on waiting for the final reply."):
+        log(f"pipeline {req_id}: early receipt reply failed")
+        if g is not None:
+            try:
+                g.alert(req_id, "ack_unconfirmed")
+            except Exception:
+                pass
+    stop = threading.Event()
+    if g is not None:
+        threading.Thread(target=_pipeline_heartbeat, args=(g, req_id, stop),
+                         daemon=True).start()
     try:
         p = run([sys.executable, PIPELINE, working_path], timeout=3600)
         ok = False
@@ -156,8 +204,29 @@ def process_publish(path, name, req_id):
                 continue
         log(f"pipeline {req_id} finished ok={ok} rc={p.returncode}")
     except Exception as e:
+        stop.set()
         log(f"pipeline {req_id} crashed: {e}")
+        if g is not None:
+            # Side effects are unknown after a pipeline crash: keep the
+            # request open and alert instead of fabricating an error verdict.
+            try:
+                g.alert(req_id, "pipeline_crashed")
+            except Exception:
+                pass
+            return
         send_reply(req_id, "error", f"release pipeline crashed before a verdict: {e}")
+    finally:
+        stop.set()
+    if g is not None:
+        try:
+            row = g.get(req_id)
+            if not row or (not row["terminal"] and not row["reason"]):
+                g.alert(req_id, "pipeline_no_final")
+                log(f"pipeline {req_id} returned without a final reply; kept for review")
+                return
+        except Exception as e:
+            log(f"guard post-pipeline check failed for {req_id}: {e}")
+            return
     try:
         os.rename(working_path, os.path.join(PROCESSED, name))
     except OSError:
@@ -169,6 +238,8 @@ def has_final_reply(req_id):
         try:
             with open(path, encoding="utf-8") as f:
                 d = json.load(f)
+            if d.get("v") == 3 and isinstance(d.get("signed"), str):
+                d = json.loads(d["signed"])
             if d.get("final", d.get("status") != "info"):
                 return True
         except Exception:
@@ -299,6 +370,52 @@ def poll_enroll():
         log(f"could not start enroll-pending: {e}")
 
 
+def guard_thread():
+    """Resident patrol + receipt sync, independent of the event worker.
+
+    Runs in the supervised bridge service even while the publish pipeline is
+    busy. Only acts when $ML_BRIDGE_HOME/guard/enabled exists so rolling back
+    the marker restores the legacy behaviour without touching state.
+    """
+    futures = {}
+    pool = None
+    sync_guard = None
+    while True:
+        try:
+            if guard_on():
+                if pool is None:
+                    from concurrent.futures import ThreadPoolExecutor
+                    import sync_guard as _sync_guard
+                    sync_guard = _sync_guard
+                    pool = ThreadPoolExecutor(max_workers=4)
+                g = _guard()
+                try:
+                    g.tick()
+                    for rid, fut in list(futures.items()):
+                        if fut.done():
+                            try:
+                                fut.result()
+                            except Exception:
+                                try:
+                                    g.alert(rid, "sync_failed")
+                                except Exception:
+                                    pass
+                            futures.pop(rid, None)
+                    rows = g.db.execute(
+                        "SELECT id FROM requests WHERE terminal IS NULL OR delivered IS NULL "
+                        "ORDER BY received LIMIT 32").fetchall()
+                    for row in rows:
+                        rid = row[0]
+                        if rid not in futures and len(futures) < 12:
+                            fut = pool.submit(sync_guard.sync, BASE, rid)
+                            futures[rid] = fut
+                finally:
+                    g.close()
+        except Exception as e:
+            log(f"guard loop error: {e}")
+        time.sleep(10)
+
+
 def main():
     lockf = open(f"{BASE}/service.lock", "w")
     try:
@@ -307,6 +424,7 @@ def main():
         log("another instance holds the lock; exiting")
         return
     log("bridge-service started")
+    threading.Thread(target=guard_thread, name="guard", daemon=True).start()
     loop = 0
     while True:
         loop += 1
@@ -343,7 +461,7 @@ def main():
             poll_enroll()
         except Exception as e:
             log(f"enrollment poll error: {e}")
-        if loop % WATCHDOG_EVERY == 0:
+        if loop % WATCHDOG_EVERY == 0 and not guard_on():
             watchdog()
         time.sleep(POLL_SECS)
 

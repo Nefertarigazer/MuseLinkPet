@@ -55,6 +55,8 @@
 | 服务在环境替换后消失 | systemd 单元需由保存的模板恢复 | 查自愈日志和工作区服务母本，按安装第 5 节恢复单元，回读运行状态 | E8、O7 |
 | 桥服务每次启动即退出，日志为 `config not found` | 单元缺 `MUSELINK_HOME` / `MUSELINK_CONFIG`，服务按 User= 的 passwd 家目录找配置 | `systemctl cat muse-bridge` 核对这两行；按安装第 5 节用 install.sh 渲染的单元替换，回读 status | E8、O7 |
 | 发版哈希、大小或版本不符 | 申报、构建文件或传输产物不一致 | 向请求方给实测与声明值，查 PC 原包、远端拼装、公开清单；纠正后由授权流程继续 | O3、O8 |
+| 新请求没有终局并弹出 `MuseLink | <req_id>` | 本地截止到期、VM 报告待核实原因、证据冲突或送达未确认 | 不重发；保留原号，用 `muse-call -Status <req_id>`／`-Check <req_id>`，VM 查 `bridge-reply-status.sh` 与 `guard.py status`，按告警与 ack 路径处理 | O3、O9 |
+| `bridge_watch.py health` 退出 1 或弹 `watchdog_pc` | 观察器心跳缺失/过期、daemon 停止，或基线未初始化 | 查 `bridge-watch` 计划任务和 `observer/observer.log`；只在桥静止时初始化一次基线再启动任务；不删除或手改 `observer/baseline.json` | E8、O7 |
 | SHELL_DISABLED | 旧动作仍调用已默认关闭的 shell | 截图、文件事实改走现有白名单 script，具体动作查经验；必要的旧兼容由用户决定配置 | O2、E7 |
 
 ## 窗口、经验库与环境

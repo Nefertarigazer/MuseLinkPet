@@ -78,6 +78,8 @@ Chromium 可把编辑器暴露为 Group，具有 SetFocus/TextPattern，却不�
 
 `vm/bridge/bridge-service.py` 处理发版队列并以子进程串行恢复待登记卡。`muse-bridge-reply.sh` 先保留每封台账，再送 PC；客户端逐封已读，终局决定请求结束。编号机制将“已收到”和“已完成”分开，送达诊断按台账与 PC 生命周期交叉核对。
 
+启用新请求护栏后，`vm/bridge/guard.py` 用持久逐请求状态机取代仅靠传输文件推断的状态（基线/held 请求号只读），同一常驻服务每 10 秒跑巡检，并经 `sync_guard.py`/`transport.sh` 同步已记录回执。PC 侧独立只读观察器 `pc/bridge_watch.py` 给每个新请求有界本地截止时间，不碰信箱就弹出可见待核实窗口，并在自身心跳停止时升级为 `watchdog_pc` 告警。回信序号、唯一终局、送达确认和未知结果规则见协议第 9 节；安装与回退见安装第 9 节。
+
 发版流水线校验请求与路径，测 PC 文件版本、大小与哈希，执行授权，再安排 PC 上传、检查远端文件、发布清单并回读公开下载。`pc/chunked-upload.ps1` 按远端块大小跳过已完成块，网络子进程有截止时间，拼装后验哈希。此前在同一条高丢包线路上实测单路 scp 0.13 MB/s，4 路 0.23、12 路 0.71，16 路约 0.85（96 MB/112.5 秒）；24 路触发远端并发保护。因此脚本提供分块并行，目标端并发与网络能力由安装者实测。
 
 代码：`vm/hooks/bridge-postman.sh/selfheal-lib.sh/bridge-alert-watch.sh`、`vm/bridge/`、`pc/file-facts.ps1`、`pc/chunked-upload.ps1`。具体处理者读取 `vm/bridge/PROTOCOL.zh.md`。

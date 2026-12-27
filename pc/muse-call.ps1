@@ -17,7 +17,12 @@
 #             [-SetupPath <exe>] [-Notes "..."]
 #   muse-call -NoWait ...            post only, print the req id, exit
 #   muse-call -Check <req_id>        read replies that arrived later
+#   muse-call -Status <req_id>       read-only local observer snapshot for this id
 #   muse-call -ListPendingReplies    replies nobody has read yet
+#   muse-call -Help                  print this usage without posting anything
+#
+# Unknown parameters are rejected before anything is written to the bridge
+# inbox (older builds silently treated them as empty messages).
 #
 # Many agent hosts cap one command (e.g. a few minutes). If yours does, call
 # with -NoWait, then poll with -Check; replies are never lost.
@@ -57,6 +62,7 @@
 # match the design-doc charset and reply_to must be a valid req id; exit 3
 # when either is bad.  Without -Thread send nothing: the index derives the
 # default thread itself.
+[CmdletBinding()]
 param(
     # ping | message | question | task | publish-release (checked below,
     # after retired names are mapped)
@@ -82,7 +88,9 @@ param(
     [string]$Product = '',
     [string]$Model = '',
     [string]$Thread = '',
-    [string]$ReplyTo = ''
+    [string]$ReplyTo = '',
+    [string]$Status = '',
+    [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,6 +100,23 @@ try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = [Console]::OutputEncoding
 } catch {}
+
+if ($Help) {
+    @(
+        'muse-call.ps1 - local agent -> Muse bridge client',
+        '  muse-call -Type ping|message|question|task -Text "..."',
+        '  muse-call -Type task -TextFile <utf8 file>',
+        '  muse-call -NoWait ...                 post only, print req id',
+        '  muse-call -Check <req_id>             read replies; never resend',
+        '  muse-call -Status <req_id>            read-only observer snapshot',
+        '  muse-call -ListPendingReplies         list unread replies',
+        '  muse-call -ListGrants | -Enroll ...   identity helpers',
+        '  muse-call -Help                       print this usage',
+        'Unknown parameters are rejected before posting. If an outcome is',
+        'unknown, query the original req id with -Status/-Check; do not resend.'
+    ) | ForEach-Object { [Console]::WriteLine($_) }
+    exit 0
+}
 
 # Request types. A retired name (renamed for good: releasing is a generic
 # action, not one app's) is still accepted from old callers and mapped here,
@@ -170,6 +195,58 @@ function Get-RequestAgent([string]$id) {
         }
     }
     return ''
+}
+
+function Show-Observer([string]$id, [switch]$OnlyAlert) {
+    $obsDir = Join-Path $BridgeRoot 'observer'
+    $statePath = Join-Path $obsDir ($id + '.state')
+    $hbPath = Join-Path $obsDir 'heartbeat.json'
+    $hbAge = -1.0
+    $hbOk = $false
+    if (Test-Path -LiteralPath $hbPath) {
+        try {
+            $hb = Read-ReplyObject $hbPath
+            if ($hb -and ($hb.PSObject.Properties.Name -contains 'at')) {
+                $hbAge = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$hb.at
+                $hbOk = ($hbAge -ge -5 -and $hbAge -le 45)
+            }
+        } catch {}
+    }
+    if (-not $hbOk) {
+        if ($hbAge -lt 0) { Out-Line "WATCH:OBSERVER_UNAVAILABLE req=$id" }
+        else { Out-Line ("WATCH:OBSERVER_STALE req=$id age={0}s" -f [int]$hbAge) }
+    }
+    if (-not (Test-Path -LiteralPath $statePath)) {
+        if (-not $OnlyAlert) { Out-Line "WATCH:NOT_TRACKED req=$id (observer has no local state yet)" }
+        return
+    }
+    $st = Read-ReplyObject $statePath
+    if ($null -eq $st) {
+        if (-not $OnlyAlert) { Out-Line "WATCH:STATE_UNREADABLE req=$id" }
+        return
+    }
+    $reason = ''
+    if (($st.PSObject.Properties.Name -contains 'reason') -and $st.reason) { $reason = [string]$st.reason }
+    $hasTerm = ($st.PSObject.Properties.Name -contains 'terminal') -and $st.terminal
+    $vmPhase = ''; $vmReason = ''; $job = ''
+    if (($st.PSObject.Properties.Name -contains 'vm') -and $null -ne $st.vm) {
+        if ($st.vm.PSObject.Properties.Name -contains 'phase') { $vmPhase = [string]$st.vm.phase }
+        if ($st.vm.PSObject.Properties.Name -contains 'reason') { $vmReason = [string]$st.vm.reason }
+        if ($st.vm.PSObject.Properties.Name -contains 'job') { $job = [string]$st.vm.job }
+    }
+    if (-not $OnlyAlert) {
+        $dl = ''
+        if ($st.PSObject.Properties.Name -contains 'deadline') {
+            $left = [int]([double]$st.deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+            $dl = " deadline_in=${left}s"
+        }
+        $term = ''
+        if ($hasTerm) { $term = " terminal=$($st.terminal) seq=$($st.seq)" }
+        Out-Line ("OBSERVER_STATE req={0} phase={1} vm_reason={2} reason={3} job={4}{5}{6}" -f $id, $vmPhase, $vmReason, $reason, $job, $term, $dl)
+    }
+    if ($reason -ne '') {
+        Out-Line ("WATCH:NEEDS_REVIEW req={0} reason={1} DO_NOT_RESEND" -f $id, $reason)
+    }
 }
 
 # An enrollment that was not approved leaves the agent without a key, so the
@@ -279,6 +356,21 @@ function Get-ArchiveState([string]$id) {
     return @{ Count = $files.Count; Final = $final }
 }
 
+if ($Status -ne '') {
+    if (-not (Test-MLReqId $Status)) { Out-Line 'ERROR: bad req id'; exit 3 }
+    Show-Observer $Status
+    $inN = @(Get-ReplyFiles $OutboxDir $Status).Count
+    $arcN = @(Get-ReplyFiles $ArchiveDir $Status).Count
+    $where = 'missing'
+    foreach ($d in @('inbox', 'claimed', 'pending', 'rejected', 'done')) {
+        if (Test-Path -LiteralPath (Join-Path (Join-Path $BridgeRoot $d) ($Status + '.json'))) {
+            $where = $d; break
+        }
+    }
+    Out-Line ("STATUS req={0} outbox_replies={1} archived_replies={2} request_location={3} (read-only snapshot; nothing moved)" -f $Status, $inN, $arcN, $where)
+    exit 0
+}
+
 # ---- identity selection ----
 $AgentId = ''
 if ($As -ne '') { $AgentId = $As }
@@ -343,6 +435,7 @@ if ($ListPendingReplies) {
 
 if ($Check -ne '') {
     if (-not (Test-MLReqId $Check)) { Out-Line 'ERROR: bad req id'; exit 3 }
+    Show-Observer $Check
     if ((Get-RequestProto $Check) -eq 3) {
         $script:V3 = $true
         if ($AgentId -eq '') { $AgentId = Get-RequestAgent $Check; $script:AgentId = $AgentId }
@@ -499,6 +592,7 @@ if ($NoWait) {
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $started = Get-Date
 $nextBeat = Get-Date
+$nextObs = Get-Date
 $interim = 0
 $watcher = New-Object System.IO.FileSystemWatcher $OutboxDir, ($reqId + '*.reply.json')
 $watcher.NotifyFilter = [System.IO.NotifyFilters]'FileName, LastWrite'
@@ -508,6 +602,10 @@ try {
         $r = Read-Replies $reqId
         $interim += $r.Count
         if ($r.Final) { Out-Line "MUSE_CALL_DONE req=$reqId"; exit 0 }
+        if ((Get-Date) -ge $nextObs) {
+            Show-Observer $reqId -OnlyAlert
+            $nextObs = (Get-Date).AddSeconds(15)
+        }
         if ((Get-Date) -ge $nextBeat) {
             Out-Line ('WAITING_FOR_MUSE req={0} elapsed={1}s timeout={2}s replies_so_far={3}' -f $reqId, [int]((Get-Date) - $started).TotalSeconds, $TimeoutSec, $interim)
             $nextBeat = (Get-Date).AddSeconds(30)
@@ -517,5 +615,6 @@ try {
 } finally {
     $watcher.Dispose()
 }
+Show-Observer $reqId
 Out-Line "MUSE_CALL_TIMEOUT req=$reqId - no final reply within ${TimeoutSec}s (interim replies read: $interim). The request is NOT lost; read it later with: muse-call -Check $reqId"
 exit 2

@@ -530,7 +530,13 @@ async function act(id) {
   ui.hover = false;
   render();
   if (id === "inbox") return ui.client.open_mailbox(null).catch(() => {});
-  if (id === "session") return ui.client.open_session().catch(() => {});
+  if (id === "session") return ui.client.open_session().catch((err) => {
+    // Surface invalid config, pending/unconfirmed launches and launch failures
+    // in the existing talk-panel status/error slot (message is localized by the
+    // backend; codes stay distinct for callers).
+    openTalk(false);
+    if (ui.panel) { ui.panel.error = err.message || tr("pet.error.backend"); updateTalk(ui.panel); }
+  });
   if (id === "done") {
     const ask = ui.snap.ask;
     if (!ask) return;

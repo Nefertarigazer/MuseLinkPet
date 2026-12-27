@@ -20,6 +20,8 @@ param(
     [switch]$PetOnly,
     [switch]$IncludeExplib,
     [switch]$ExplibOnly,
+    [switch]$IncludeBridgeWatch,
+    [switch]$BridgeWatchOnly,
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
@@ -27,9 +29,15 @@ if ($ToolDir -eq '') { $ToolDir = Split-Path -Parent $PSScriptRoot }
 $launcher = Join-Path $ToolDir 'launcher.exe'
 $user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
 
-function New-MLSettings([switch]$Long) {
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew -StartWhenAvailable
+function New-MLSettings([switch]$Long, [switch]$Restart) {
+    if ($Restart) {
+        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -MultipleInstances IgnoreNew -StartWhenAvailable `
+            -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+    } else {
+        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -MultipleInstances IgnoreNew -StartWhenAvailable
+    }
     if ($Long) { $s.ExecutionTimeLimit = 'PT0S' }
     return $s
 }
@@ -50,7 +58,7 @@ $plan = @(
 )
 # *Only: register just that one task. Without it the base plan above is
 # re-registered too, which moves executor-host to the Limited run level.
-if ($MailboxOnly -or $PetOnly -or $ExplibOnly) { $plan = @() }
+if ($MailboxOnly -or $PetOnly -or $ExplibOnly -or $BridgeWatchOnly) { $plan = @() }
 # Retired mailbox switches are compatibility aliases for the pet task.
 if ($IncludePet -or $PetOnly -or $IncludeMailbox -or $MailboxOnly) {
     $plan += @{ Name = 'pet'; Action = (Get-Action 'pet\pet.ps1');
@@ -83,7 +91,25 @@ if ($IncludeExplib -or $ExplibOnly) {
                 Trigger = (New-ScheduledTaskTrigger -Daily -At '12:30');
                 Principal = $limited; Settings = (New-MLSettings) }
 }
-if ($IncludeWatchdog -and -not $MailboxOnly -and -not $PetOnly -and -not $ExplibOnly) {
+if ($IncludeBridgeWatch -or $BridgeWatchOnly) {
+    $bridgeRoot = Join-Path $ToolDir 'muse-bridge'
+    $watchSettings = New-MLSettings -Long -Restart
+    $pythonw = Join-Path $ToolDir 'mailbox\.venv\Scripts\pythonw.exe'
+    $watchAction = if (Test-Path -LiteralPath $pythonw) {
+        # pythonw is a GUI-subsystem process: no console flash, and Task Scheduler
+        # tracks the long-running supervisor so RestartCount applies (launcher.exe
+        # exits immediately, which would leave the task Ready and unsupervised).
+        $watchArgs = '"' + (Join-Path $ToolDir 'bridge_watch.py') + '" "' + $bridgeRoot + '" supervise'
+        New-ScheduledTaskAction -Execute $pythonw -Argument $watchArgs -WorkingDirectory $ToolDir
+    } else {
+        Get-Action 'bridge-watch.ps1' ('-Root "' + $bridgeRoot + '"')
+    }
+    $plan += @{ Name = 'bridge-watch';
+                Action = $watchAction;
+                Trigger = (New-ScheduledTaskTrigger -AtLogOn -User $user);
+                Principal = $limited; Settings = $watchSettings }
+}
+if ($IncludeWatchdog -and -not $MailboxOnly -and -not $PetOnly -and -not $ExplibOnly -and -not $BridgeWatchOnly) {
     $t = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 3)
     $plan += @{ Name = 'tailscale-watchdog'; Action = (Get-Action 'tailscale-watchdog.ps1'); Trigger = $t;
                 Principal = (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest); Settings = (New-MLSettings) }

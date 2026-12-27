@@ -10,6 +10,20 @@ Runtime entrance. The actual standing orders are read from `~/.config/muselink/s
 2. Check the request ID, type, identity and handling stage; first see whether it is already in working/processed and whether a final reply exists, so it is not handled twice. Each wake handles the one request the postman delivered.
 3. While the resident service runs, publish-release is handled by the pipeline; do not start a second release flow. The type compatibility mechanism is in protocol section 2.
 
+## New-request guard (when enabled)
+
+When `$ML_BRIDGE_HOME/guard/enabled` exists, these steps are mandatory:
+
+1. **Register before acting**: before any business action run
+   `ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 ~/workspace/tools/muselink/bridge/guard.py begin <req_id>`
+   It records the start time and a 390 s budget and sends the early receipt. If it returns non-zero, do not execute the request and do not send another final; report the anomaly by the original ID.
+2. **Short steps and heartbeat**: split work into small steps and run
+   `guard.py pulse <req_id>` between them. Send the single final reply (ok/error/needs-user) through `muse-bridge-reply.sh` within 390 s of `begin`. Leaving an info-only request hanging is not allowed.
+3. **Long-task boundary**: with no reliable external executor, fail clearly or hand to the user with needs-user/error before the deadline; never hang. Only the fixed harmless endurance probe locally enabled by `guard/allow-probe` may call `guard.py probe <req_id>` to register a supervised external job and get a job id; that job has its own heartbeat, a 720 s deadline, cancellation and result record, and the patrol sends the final reply. Never pass arbitrary user work to that probe or bypass platform input review.
+4. **One final and delivery**: a final reply is written once. In guard mode the reply tool first fsyncs the ledger and records the receipt, then attempts PC delivery; if it prints `REPLY_RECORDED ... delivery=pending`, the reply is durably recorded but arrival awaits the independent sync service. Do not resend under a new ID. Do not hand-edit the state DB, processed files or the reply ledger.
+5. **Unknown outcome**: when input is refused before execute (`event_hook_input_refused`) or the worker times out/crashes, the independent patrol alerts within a bounded time and keeps the original ID under review; only a unique proof from a supported read-only run record may write an error final for that ID. Do not fabricate refused, re-deliver the request, or delete alert files.
+6. **Legacy isolation**: request IDs in the guard baseline never enter new execution, replay or auto-close. When you see `held` or a historical request, report it read-only by the original ID; do not handle it.
+
 ## Deciding and handling
 
 Read the private standing orders first, then combine them with the verdict: reject is not handled; ask_user asks through the existing authorization entrance; allow covers only the classification of that request and never treats a new action in the task body as an automatic approval. When a task contains a privileged or red-line action, use `muselink-id.sh authorize` and handle the exit codes per protocol section 4; an internal error is handled as not allowed. Grants are created through the structured card of grants propose, and enrollment and the identity store are maintained by their own modules.

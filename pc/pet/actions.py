@@ -7,9 +7,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from urllib.parse import urlsplit
 import webbrowser
 
+from .session import Session, Uncertain
 from .watch import done_info, read, read_json
 
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -21,44 +21,6 @@ POWERSHELL = str(Path(os.environ.get('SystemRoot', 'C:/Windows')) /
                  'System32/WindowsPowerShell/v1.0/powershell.exe')
 
 
-MUSE_URL = 'https://muse.ai/'
-MUSE_APP_NAME = 'Muse'     # the name in muse.ai's web app manifest
-PROFILE_RX = re.compile(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}')
-# Chrome and Edge register each installed web app as an uninstall entry:
-#   DisplayName = the app's name, UninstallString =
-#   "<browser>.exe" --profile-directory=<p> --uninstall-app-id=<32 x a-p>
-_UNINSTALL_RX = re.compile(r'^\s*"([^"]+\\(?:chrome|msedge)\.exe)"\s+--profile-directory=(?:"([^"]+)"|(\S+))'
-                           r'\s+--uninstall-app-id=([a-p]{32})\s*$', re.I)
-def installed_web_apps():
-    """[{name, browser, profile, app_id}] of the current user's installed
-    Chrome / Edge web apps; [] when none or not on Windows."""
-    try:
-        import winreg
-    except ImportError:
-        return []
-    out = []
-    path = r'Software\Microsoft\Windows\CurrentVersion\Uninstall'
-    try:
-        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path)
-    except OSError:
-        return []
-    with root:
-        for i in range(4096):
-            try:
-                sub = winreg.EnumKey(root, i)
-            except OSError:
-                break
-            try:
-                with winreg.OpenKey(root, sub) as key:
-                    name = str(winreg.QueryValueEx(key, 'DisplayName')[0])
-                    cmd = str(winreg.QueryValueEx(key, 'UninstallString')[0])
-            except OSError:
-                continue
-            m = _UNINSTALL_RX.match(cmd)
-            profile = m and (m[2] or m[3])
-            if m and PROFILE_RX.fullmatch(profile) and os.path.isfile(m[1]):
-                out.append(dict(name=name, browser=m[1], profile=profile, app_id=m[4].lower()))
-    return out
 class ActionError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -67,13 +29,14 @@ class ActionError(Exception):
 
 class Actions:
     def __init__(self, tool, config=None, runner=subprocess.run, opener=webbrowser.open,
-                 web_apps=installed_web_apps, popen=subprocess.Popen):
+                 web_apps=None, popen=subprocess.Popen, session=None):
         self.tool = Path(tool)
         self.config = config or {}
         self._run = runner
         self._opener = opener
-        self._web_apps = web_apps
         self._popen = popen
+        # One persistent Session: its lock/cooldown debounces repeat clicks.
+        self._session = session or Session(opener=self._opener, popen=self._popen)
 
     def _script(self, script, *args):
         return self._run([POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy',
@@ -152,40 +115,16 @@ class Actions:
         raise ActionError('open_failed', t('pet.error.mailbox_open'))
 
     def open_session(self):
-        """The Muse session, in this order:
-        1. the installed Muse web app (Chrome / Edge "install app"), launched
-           as its own window; with pet.session_profile set, the one installed
-           in that profile is preferred;
-        2. pet.session_browser (+ pet.session_profile): that browser and
-           profile open the session URL (a personal value, empty by default);
-        3. the system default browser opens the session URL.
-        The session URL is pet.session_url, default https://muse.ai/."""
-        url = self.config.get('session_url') or MUSE_URL
-        browser = self.config.get('session_browser') or ''
-        profile = self.config.get('session_profile') or ''
-        parsed = urlsplit(url)
-        if (parsed.scheme != 'https' or not parsed.netloc or parsed.username or parsed.password
-                or not isinstance(browser, str) or not isinstance(profile, str)
-                or (profile and not PROFILE_RX.fullmatch(profile))
-                or (browser and not (os.path.isabs(browser) and browser.lower().endswith('.exe')))):
-            raise ActionError('invalid_config', t('pet.error.invalid_config'))
-        apps = [a for a in self._web_apps() if a['name'] == MUSE_APP_NAME]
-        apps.sort(key=lambda a: a['profile'] != profile)
-        for app in apps:
-            if self._launch([app['browser'], '--profile-directory=' + app['profile'], '--app-id=' + app['app_id']]):
-                return
-        if browser:
-            if not os.path.isfile(browser):
-                raise ActionError('invalid_config', t('pet.error.invalid_config'))
-            argv = [browser] + (['--profile-directory=' + profile] if profile else []) + [url]
-            if self._launch(argv):
-                return
-            raise ActionError('open_failed', t('pet.error.open_failed'))
-        if not self._opener(url):
-            raise ActionError('open_failed', t('pet.error.open_failed'))
-    def _launch(self, argv):
+        """Open Muse in priority order: official Windows Muse app, genuinely
+        installed Chrome Muse PWA, then pet.session_url (default
+        https://muse.ai/) in the configured trusted browser/profile or the
+        system default browser. Returns the resolved target summary; raises a
+        localized ActionError with code invalid_config, pending or open_failed."""
         try:
-            self._popen(argv, cwd=str(Path(argv[0]).parent), creationflags=DETACH_FLAGS)
-            return True
-        except OSError:
-            return False
+            return self._session.open(self.config)
+        except ValueError:
+            raise ActionError('invalid_config', t('pet.error.invalid_config'))
+        except Uncertain:
+            raise ActionError('pending', t('pet.error.session_pending'))
+        except (OSError, subprocess.SubprocessError):
+            raise ActionError('open_failed', t('pet.error.open_failed'))

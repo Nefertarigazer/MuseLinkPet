@@ -34,6 +34,9 @@ INBOX="$ML_BRIDGE_HOME/inbox"
 mkdir -p "$INBOX" "$ML_BRIDGE_HOME/processed" "$ML_BRIDGE_HOME/rejected"
 PC_INBOX="$PC_BRIDGE_DIR\\inbox"
 IDSH="$MUSELINK_VM_DIR/muselink-id.sh"
+guarded=0
+[ ! -f "$ML_BRIDGE_HOME/guard/enabled" ] || guarded=1
+guard() { ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$MUSELINK_VM_DIR/bridge/guard.py" "$@"; }
 
 LIST="$(ml_ps "Get-ChildItem -LiteralPath $(ml_psq "$PC_INBOX") -Filter *.json -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { \$_.Name }; 'LIST_OK'" 2>/dev/null | tr -d '\r')"
 if ! printf '%s\n' "$LIST" | grep -qx 'LIST_OK'; then
@@ -79,6 +82,9 @@ while IFS= read -r name; do
     ml_hook_event "fetch_failed" "$(ml_json req_id "$id")"
     ml_hook_silent "fetch_failed" "$(ml_json req_id "$id")"
   fi
+  if [ "$guarded" = 1 ] && ! guard reserve "$id" "$TMPD/$name"; then
+    LAST_REASON="held"; LAST_ID="$id"; continue
+  fi
   ROUTE="inbox" CODE="" TYPE="" DECISION="" REASON="" REPLY_HINT="" AGENT="" AUTH=""
   if [ -f "$IDSH" ]; then
     ROUTE_JSON="$(bash "$IDSH" route "$TMPD/$name" "$id" 2>>"$ML_STATE_DIR/bridge-postman.log")"; rc=$?
@@ -120,6 +126,12 @@ except Exception:
     pass
 print(t)' "$TMPD/$name" "$MUSELINK_VM_DIR" 2>/dev/null | tr -d '\r')"
   fi
+  if [ "$guarded" = 1 ] && [ "$ROUTE" != inbox ]; then
+    if ! guard claim "$id" "$ROUTE"; then
+      ml_hook_event "guard_claim_failed" "$(ml_json req_id "$id" route "$ROUTE")"
+      LAST_REASON="guard_claim_failed" LAST_ID="$id"; continue
+    fi
+  fi
   case "$ROUTE" in
     rejected)
       move_pc "$name" rejected
@@ -137,16 +149,29 @@ print(t)' "$TMPD/$name" "$MUSELINK_VM_DIR" 2>/dev/null | tr -d '\r')"
       move_pc "$name" pending     # muse-call -Check: STATE:PENDING_ENROLL
       LAST_REASON="pending_enroll" LAST_ID="$id" HANDLED=$((HANDLED + 1)); continue ;;
   esac
+  if [ "$guarded" = 1 ]; then
+    if [ ! -f "$INBOX/$name" ]; then
+      ml_hook_event "route_missing" "$(ml_json req_id "$id")"
+      LAST_REASON="route_missing" LAST_ID="$id"; continue
+    fi
+    phase=wake
+    case "$TYPE" in publish-release) phase=pipeline ;; esac
+    if ! guard claim "$id" "$phase"; then
+      ml_hook_event "guard_claim_failed" "$(ml_json req_id "$id" phase "$phase")"
+      LAST_REASON="guard_claim_failed" LAST_ID="$id"; continue
+    fi
+  fi
   move_pc "$name" claimed
   case "$TYPE" in
     publish-release)   # TYPE is already the current name (retired ones mapped above)
-      if [ "$service_up" = "1" ]; then
+      if [ "$service_up" = "1" ] || [ "$guarded" = "1" ]; then
         ml_hook_event "pipeline_owned" "$(ml_json req_id "$id")"
         LAST_REASON="pipeline_owned" LAST_ID="$id" HANDLED=$((HANDLED + 1)); continue
       fi ;;
   esac
   PAYLOAD="$(REQ_ID="$id" LOCAL_PATH="$INBOX/$name" AGENT="$AGENT" AUTH="$AUTH" DECISION="$DECISION" \
     REASON="$REASON" VERDICT="$ML_BRIDGE_HOME/verdicts/$id.json" HAVE_ID="$([ -f "$IDSH" ] && echo 1 || echo 0)" \
+    GUARDED="$guarded" GUARD_CMD="$MUSELINK_VM_DIR/bridge/guard.py" BRIDGE_HOME="$ML_BRIDGE_HOME" \
     python3 - <<'PYEOF'
 import json, os
 p = {"req_id": os.environ["REQ_ID"], "local_path": os.environ["LOCAL_PATH"]}
@@ -163,9 +188,17 @@ if os.environ["HAVE_ID"] == "1":   # additive fields; the production prompt igno
     for k, env in (("agent_id", "AGENT"), ("auth", "AUTH"), ("decision", "DECISION"), ("reason", "REASON")):
         p[k] = os.environ[env]
     p["verdict_path"] = os.environ["VERDICT"]
+if os.environ.get("GUARDED") == "1":
+    p["guard_enabled"] = True
+    p["guard_cmd"] = os.environ["GUARD_CMD"]
+    p["bridge_home"] = os.environ["BRIDGE_HOME"]
+    p["guard_worker_budget_secs"] = 390
+    p["guard_job_budget_secs"] = 720
+    p["guard_protocol"] = os.path.join(os.path.dirname(os.environ["GUARD_CMD"]), "PROTOCOL.md")
 print(json.dumps(p, ensure_ascii=False))
 PYEOF
 )"
+  ml_hook_event "wake_intent" "$(ml_json req_id "$id")"
   ml_hook_wake "codex_message" "$PAYLOAD"
 done <<< "$NAMES"
 
