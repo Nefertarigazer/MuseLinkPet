@@ -65,7 +65,8 @@ if f"{VM_DIR}/bridge" not in sys.path:
     sys.path.insert(0, f"{VM_DIR}/bridge")
 from muselink_id import current_type  # noqa: E402  retired type names -> current
 WATCHDOG_EVERY = 20          # loops (20 * 15 s = 5 min)
-STALL_SECS = 600             # 10 minutes
+STALL_SECS = 600             # legacy watchdog only when guard is off
+PIPELINE_TIMEOUT_S = 4 * 3600  # release pipeline runs hours-scale, not 10 minutes
 
 for d in (INBOX, WORKING, PROCESSED, REJECTED, ALERTS, REPLIES, PENDING):
     os.makedirs(d, exist_ok=True)
@@ -193,7 +194,8 @@ def _process_publish(path, name, req_id, g):
     if not send_reply(req_id, "info",
                       "Release request received; the resident pipeline has taken it (version guard, "
                       "hash/size checks on the PC, upload, hash check on the server, manifest flip, "
-                      "public check). Expect the final ok/error within ~10 minutes; keep waiting - "
+                      "public check). Normally the final ok/error arrives within minutes; the "
+                      "supervised pipeline may run up to 4 hours (approval/upload wait). Keep waiting - "
                       "muse-call prints this note and goes on waiting for the final reply."):
         log(f"pipeline {req_id}: early receipt reply failed")
         if g is not None:
@@ -207,7 +209,7 @@ def _process_publish(path, name, req_id, g):
         threading.Thread(target=_pipeline_heartbeat, args=(g, req_id, stop),
                          daemon=True).start()
     try:
-        p = run([sys.executable, PIPELINE, working_path], timeout=3600)
+        p = run([sys.executable, PIPELINE, working_path], timeout=PIPELINE_TIMEOUT_S)
         ok = False
         for line in reversed((p.stdout or "").strip().splitlines()):
             try:

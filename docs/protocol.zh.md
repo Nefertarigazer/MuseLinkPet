@@ -24,6 +24,8 @@ VM 根为 `$ML_BRIDGE_HOME`：`inbox/working/processed/rejected` 是处理阶段
 
 无签名请求使用 `req_id`、`created_at`、`from`、`type`、`text`、对象 `payload`，以及 `reply_protocol`。`text` 是请求数据；结构参数放 payload。身份信封的内层字段见第 3 节。
 
+请求信封（v2/v3 的 payload 均适用）：`payload.muselink` 为结构化摘要，含 `format:2`、短 `summary`（≤400 字，唤醒输入再截到 280）、`files:[{path,sha256,size,role}]`、`reply_format` 和可选 `retry_of`。`pc/muse-call.ps1` 的 `-Summary`、`-File`、`-RetryOf` 生成这些字段；`-TextFile` 自动登记文件路径/SHA-256。完整 `text`/`payload` 保留在请求文件中供 worker 读，hook 唤醒载荷只带 `summary`/`text` 短摘要、`payload_keys`、文件路径/哈希和 `local_path`，不再复制完整 payload、脚本全文或长祈使散文；细节不丢失、不脱敏。回信采用短结构化摘要（`SUMMARY`/`FILES`/`EVIDENCE` 等），长报告与脚本放文件按路径/哈希交接。
+
 | 类型 | 含义 |
 | --- | --- |
 | `ping` | 通道往返确认 |
@@ -121,7 +123,7 @@ VM inflight 标记在状态目录中，按字段解析而不 source；包含请�
 
 | 检测器 → 平台 hook | 唤醒原因 | payload |
 | --- | --- | --- |
-| bridge-postman → codex-bridge-watch | codex_message | req_id、local_path、type、created_at、text 前 400 字、payload 或 parse_error；身份扩展 agent_id/auth/decision/reason/verdict_path |
+| bridge-postman → codex-bridge-watch | codex_message | req_id、local_path、type、created_at、短摘要 summary/text（≤280）、payload_keys、files 路径/哈希、可选 retry_of/reply_format 或 parse_error；身份扩展 agent_id/auth/decision/reason/verdict_path；guard 扩展 guard_enabled/guard_cmd/bridge_home/budgets/guard_protocol。不复制完整 payload 或长正文 |
 | popup-fallback → popup-wake-fallback | popup_recovered | req_id/mode/summary/kind/done_at/result |
 | 同上 | popup_expired | req_id/mode/summary |
 | bridge-alert-watch → bridge-alert-watch | bridge_alert | alert_id/path/text 前 600 字/written_at/more/attempt/max_attempts/ack |
@@ -147,18 +149,22 @@ VM inflight 标记在状态目录中，按字段解析而不 source；包含请�
 
 ## 9 新请求护栏与独立观察器
 
-护栏启用时（存在 `$ML_BRIDGE_HOME/guard/enabled`），新请求以 `req_id` 和不可替换的请求摘要绑定到 `guard/state.db`（SQLite WAL）。启用前采集的全部请求号组成只读基线：绝不路由、领取、重跑、告警或自动关单；延迟到达的基线旧号回信也会被拒绝。每个新请求按路由 → wake/pipeline/refused/external → 终态流转，保存截止时间且只有唯一回信序号；同号第二终局或改动回信字节会被拒绝（已跟踪的终态请求再由 `muse-bridge-reply.sh` 回信时退出 4）。处理者在业务动作前执行 `guard.py begin <req_id>`，目标是在 120 秒入站预算内发出早回执 `info`，用 `guard.py pulse` 续报进展，并在 begin 后 390 秒内只给一个终局。可能超过 worker 硬上限的工作只允许走固定无害的本机探针（`guard/allow-probe`、`guard.py probe <req_id>`）：护栏登记唯一外部 job、720 秒截止时间、心跳、取消标记和结果文件；worker 在平台截止前退出，由独立巡检发终局。
+护栏启用时（存在 `$ML_BRIDGE_HOME/guard/enabled`），新请求以 `req_id` 和不可替换的请求摘要绑定到 `guard/state.db`（SQLite WAL）。启用前采集的全部请求号组成只读基线：绝不路由、领取、重跑、告警或自动关单；延迟到达的基线旧号回信也会被拒绝。每个新请求按路由 → wake/pipeline/refused/external → 终态流转，保存截止时间且只有唯一回信序号；同号第二终局或改动回信字节会被拒绝（已跟踪的终态请求再由 `muse-bridge-reply.sh` 回信时退出 4）。处理者在业务动作前执行 `guard.py begin <req_id>`，入站等待 180 秒后发出早回执 `info` 并取得 390 秒分诊预算；短活用 `guard.py pulse <req_id> --note` 续报并在 begin 后 390 秒内给唯一终局。重活必须用 `guard.py handoff <req_id> --long` 交接：护栏登记 `external` 长任务（默认上限 7 天，可运行数小时）、job 目录和 intent，回 handoff info，worker 退出后平台约 600 秒上限不再约束该工作；执行者每隔几分钟用 `guard.py pulse <req_id> --note "阶段/活动"` 心跳（或写 `progress.json` 的 `heartbeat/stage/note`），巡检每 180 秒自动回 `info` 进度（job、阶段、已运行时间、心跳年龄），完成后由执行者按原号发唯一终局。心跳失联只记录可见告警 `long_job_stale`，不杀任务、不伪造终局。固定无害探针仍走 `guard/allow-probe` + `guard.py probe <req_id>`，保留 720 秒固定预算/取消/结果文件并由巡检发终局；任意用户任务不得交给探针。
 
-独立巡检在受监督的 `muse-bridge` 服务内每 10 秒运行一次（`guard.py tick`）并同步已记录回执；路由/摘要冲突、回执确认失败、worker 消失、截止未知、流水线崩溃或没有终局、外部 job 丢失/超期/取消、台账冲突和送达未确认都写入 `alerts/<req_id>.txt`。告警文件只记录需要核实：没有唯一只读证据时，未知结果绝不改成 `ok` 或 `error`；仅当存在唯一绑定、干净且确为 execute 前 `event_hook_input_refused` 的证据时，才允许经正常回信接口写一次 `error` 终局。VM 为 PC 观察器写只含元数据的 `<id>.vm` 快照；送达按既有 v3 签名校验在 PC 侧核对字节。`REPLY_RECORDED ... delivery=pending` 表示回信已进持久台账但尚未确认到达 PC，由独立回执同步重试，绝不靠重发业务请求。
+入站等待到期仍未 begin 时，护栏写入结构化 `error` 终局并设 `blocked_kind=not_started_unconfirmed`（`CAUSE: unconfirmed`，不设 `blocked_review_required`、不弹窗）；若检测到迟到的 `begin` 则分类 `late_worker`（慢启动，非审查拦截）；请求方按回信提示把脚本/长散文落文件、用短摘要结构重发新请求号并以 `-RetryOf <原号>` 关联。重试最多 2 次（链路总数 3）；原号为终局，迟到 worker 不能再 begin，避免双执行。重试用尽后不再自动重试：未确证只保留可见状态 `retry_exhausted_unconfirmed`；只有唯一绑定、干净且确为 execute 前 `event_hook_input_refused` 的只读证明（可经 `guard.py observe` 或 `guard/proofs/<id>.json` 投递）才写 `error` 终局、设置 `blocked_kind=confirmed_refusal` 并标记 `blocked_review_required`；同一条重试链只弹一次 Ao 审核弹窗。确证拦截后回信含 `RETRYABLE` 与 `-RetryOf` 指引。
 
-PC 侧 `pc/bridge_watch.py` 除自己的 `observer/` 目录外全是只读观察。每个新请求有 120 秒首截止、收到 `info` 后 390 秒（发版请求 900 秒）和 720 秒外部 job 预算；外部心跳缺失（75 秒）、请求文件缺失、证据变化或时钟倒退都会设置待核实原因。到达截止或有原因时写 `<id>.notice`，并弹出双语“未确认结果，请按原号核查，不要重发”的可见 `MuseLink | <req_id>` 窗口；点击确定写 `<id>.seen` 并对同一原因去重。`muse-call -Status <req_id>` 打印只读快照；阻塞等待的 `muse-call` 在观察器报原因期间打印 `WATCH:NEEDS_REVIEW ... DO_NOT_RESEND`。`daemon`/`supervise` 每 10 秒刷新 `observer/heartbeat.json`；`health` 在心跳超过 45 秒时非零退出并弹出可见 `watchdog_pc` 告警，让“巡检停了”与“请求卡住”可区分。PC 与 VM 巡检都不依赖事件 worker、不依赖告警文件先生成，也不依赖告警 hook 成功。
+独立巡检在受监督的 `muse-bridge` 服务内每 10 秒运行一次（`guard.py tick`）并同步已记录回执；路由/摘要冲突、回执确认失败、worker 消失、截止未知、流水线崩溃或没有终局、外部 job 丢失/超期/取消、长任务心跳失联、台账冲突和送达未确认都写入 `alerts/<req_id>.txt`。告警文件只记录需要核实；未确证结果保持可见状态，绝不误报成平台审查拦截。VM 为 PC 观察器写只含元数据的 `<id>.vm` 快照（含 job_kind/note/retry/blocked_kind）；送达按既有 v3 签名校验在 PC 侧核对字节。`REPLY_RECORDED ... delivery=pending` 表示回信已进持久台账但尚未确认到达 PC，由独立回执同步重试，绝不靠重发业务请求。
 
-边界：平台输入审查不能由本工程关闭或绕过；被拒输入在没有唯一绑定证据时保留未知，本工程不承诺消除平台误拒。网络全断时 PC 仍能本地显示截止与弹窗、持久排队新请求；恢复后远端可见性与告警按原号补达核对，但离线期间不承诺远端即时可见。只有固定且在本地显式启用的探针可交给外部执行者；任意长活仍按有界预算完成，或明确失败/转人工核实。代码：`vm/bridge/guard.py/probe_job.py/sync_guard.py/transport.sh/guard-ctl.sh`、`pc/bridge_watch.py/bridge-watch.ps1/verify-bridge-reply.ps1`；安装与回退见安装第 9 节。
+PC 侧 `pc/bridge_watch.py` 除自己的 `observer/` 目录外全是只读观察。每个新请求有 300 秒首截止、收到 `info` 后 390 秒（发版请求按护栏流水线 4 小时预算、PC 侧约 4 小时 6 分）和 720 秒固定探针预算；长任务按护栏 7 天上限、900 秒心跳告警运行，不会被 600/720 秒预算截断。普通超时、慢启动、长任务心跳告警、证据问题、请求文件缺失或时钟倒退只写 `<id>.notice` 与可见状态（不弹窗）；**只有** `blocked_review_required`（平台输入审查已确证拦截、需 Ao 审核/放行）才弹出双语 `MuseLink | <req_id>` 窗口，点击确定写 `<id>.seen` 并对同一原因去重。`muse-call -Status <req_id>` 对确证拦截打印 `WATCH:BLOCKED_REVIEW_REQUIRES_AO`，其余原因打印 `WATCH:NEEDS_REVIEW ... DO_NOT_RESEND`。`daemon`/`supervise` 每 10 秒刷新 `observer/heartbeat.json`；`health` 在心跳超过 45 秒时非零退出并写 `watchdog_pc` 可见通知（不弹窗，避免常规通知打扰 Ao）。PC 与 VM 巡检都不依赖事件 worker、不依赖告警文件先生成，也不依赖告警 hook 成功。
+
+边界：平台输入审查不能由本工程关闭或绕过；被拒输入在没有唯一绑定证据时只走可见状态与换说法重试，不误弹窗，也不承诺消除平台误拒。长任务交接让已通过审查的分诊轮次把工作交给常驻服务/Muse 对话/派单执行者，避免约 600 秒 worker 上限约束工作时长；平台输入审查仍作用于每个新唤醒。网络全断时 PC 仍能本地显示截止与可见通知、持久排队新请求；恢复后远端可见性与告警按原号补达核对，但离线期间不承诺远端即时可见。代码：`vm/bridge/guard.py/probe_job.py/sync_guard.py/transport.sh/guard-ctl.sh`、`pc/bridge_watch.py/bridge-watch.ps1/verify-bridge-reply.ps1`；安装与回退见安装第 9 节。
 
 ### 恢复与执行时限
 
 只有首次成功的 `begin` 才允许执行业务。即使原 worker 刚发完收件回执就崩溃，第二次调用也必须停下，按原号核实外部操作。取件失败时保留该项并继续检查下一项。回执同步轮流核查各个待处理号，独立于业务执行。
 
-只有本机显式启用的固定耐久探针可交接。通过审查的 worker 调用一次 `guard.py probe <req_id>`，回报作业号后退出。常驻服务先记启动意图，再在自己的服务进程组内启动固定子进程，不接受用户命令。720 秒总时限取代短任务时限，心跳不能续期。用 `guard.py cancel <req_id>` 取消，用 `guard.py status <req_id>` 查询。失联或迟到保留待核实。无需用户级服务管理器。
+只有本机显式启用的固定耐久探针走常驻服务子进程交接：通过审查的 worker 调用一次 `guard.py probe <req_id>`，回报作业号后退出。常驻服务先记启动意图，再在自己的服务进程组内启动固定子进程，不接受用户命令。720 秒总时限取代短任务时限，心跳不能续期。用 `guard.py cancel <req_id>` 取消，用 `guard.py status <req_id>` 查询。失联或迟到保留待核实。无需用户级服务管理器。
 
-每轮巡检结束后等待 10 秒。忽略处理耗时，PC 发现请求和发现到期各最多约 10 秒，本地 120 秒截止对应从投递起约 140 秒。休眠、负载、验签耗时、桌面未登录都会增加延迟。弹窗尝试不代表用户已确认。VM 和 PC 分别按本机时钟计时。
+通用重活走 `guard.py handoff <req_id> --long`：护栏只登记外部长任务与 job 目录，不执行请求中的任意命令；实际工作由通过审查后的常驻服务、Muse 本人对话或派单执行者承担（默认 7 天安全上限，按小时计），执行者用 `guard.py pulse <req_id> --note` 或 `progress.json` 报心跳/阶段，护栏独立巡检每 180 秒发一封 `info` 进度回信，直到执行者按原号发唯一终局。心跳超过 900 秒只记可见告警 `long_job_stale`，不取消、不终局；7 天到期记 `long_job_overdue`。长任务不会因约 600 秒 worker 上限或 720 秒探针预算被截断。
+
+发版流水线总时限为 4 小时（护栏预算 4 小时 5 分、常驻服务子进程超时 4 小时、PC 发版预算约 4 小时 6 分），不再用 10–15 分钟截断；普通重活按上一节 `handoff --long` 交接。每轮巡检结束后等待 10 秒。忽略处理耗时，PC 发现请求和发现到期各最多约 10 秒，本地 300 秒首截止覆盖 hook 轮询（最多 60 秒）+ VM 180 秒入站等待 + 传输延迟。休眠、负载、验签耗时、桌面未登录都会增加延迟。弹窗尝试不代表用户已确认。VM 和 PC 分别按本机时钟计时。

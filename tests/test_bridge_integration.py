@@ -139,9 +139,18 @@ ml_scp_to() { cp "$1" "$2"; }
 
     def test_guarded_postman_claims_wake_payload_and_holds_old(self):
         self.init_guard([self.old])
+        long_prose = 'LONG_IMPERATIVE_PROSE ' * 80
         doc = {'req_id': self.rid, 'created_at': '2000-01-01T00:00:00Z',
-               'from': 'test-agent', 'type': 'question', 'text': 'hello guard',
-               'payload': {}, 'reply_protocol': 2}
+               'from': 'test-agent', 'type': 'question', 'text': long_prose,
+               'payload': {'script': 'SECRET_SCRIPT_BODY ' * 50,
+                           'muselink': {'format': 2,
+                                        'summary': 'short structured summary',
+                                        'files': [{'path': '/tmp/report.md',
+                                                   'sha256': 'a' * 64,
+                                                   'size': 12,
+                                                   'role': 'detail'}],
+                                        'retry_of': 'old_req_001'}},
+               'reply_protocol': 2}
         (self.pc / 'inbox' / (self.rid + '.json')).write_text(json.dumps(doc), encoding='utf-8')
         p = subprocess.run([BASH, str(self.vm / 'hooks' / 'bridge-postman.sh')], env=self.env,
                            capture_output=True, text=True, encoding='utf-8', errors='replace',
@@ -150,6 +159,16 @@ ml_scp_to() { cp "$1" "$2"; }
         self.assertIn('"guard_enabled": true', p.stdout)
         self.assertIn('"guard_worker_budget_secs": 390', p.stdout)
         self.assertIn('"guard_job_budget_secs": 720', p.stdout)
+        self.assertIn('"guard_long_job_budget_secs": 604800', p.stdout)
+        self.assertIn('"guard_progress_secs": 180', p.stdout)
+        self.assertIn('"text": "short structured summary"', p.stdout)
+        self.assertIn('"summary": "short structured summary"', p.stdout)
+        self.assertIn('"payload_keys": ["script"]', p.stdout)
+        self.assertIn('"path": "/tmp/report.md"', p.stdout)
+        self.assertIn('"retry_of": "old_req_001"', p.stdout)
+        self.assertIn('"envelope_format": 2', p.stdout)
+        self.assertNotIn('SECRET_SCRIPT_BODY', p.stdout)
+        self.assertNotIn('LONG_IMPERATIVE_PROSE', p.stdout)
         self.assertIn(self.rid, p.stdout)
         self.assertTrue((self.bridge / 'inbox' / (self.rid + '.json')).exists())
         self.assertTrue((self.pc / 'claimed' / (self.rid + '.json')).exists())
@@ -158,7 +177,7 @@ ml_scp_to() { cp "$1" "$2"; }
             row = db.execute('SELECT phase, deadline-received, digest FROM requests WHERE id=?',
                              (self.rid,)).fetchone()
             self.assertEqual(row[0], 'wake')
-            self.assertAlmostEqual(row[1], 120, delta=2)
+            self.assertAlmostEqual(row[1], 180, delta=2)
             self.assertEqual(len(row[2]), 64)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM requests WHERE id=?',
                                         (self.old,)).fetchone()[0], 0)

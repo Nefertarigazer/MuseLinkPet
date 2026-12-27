@@ -120,9 +120,14 @@ class ShellPaths(unittest.TestCase):
         self.assertTrue(out.startswith("WAKE: codex_message "), out + err)
         payload = json.loads(out.split(" ", 2)[2])
         self.assertEqual(payload["req_id"], "msg_20261112_000004")
-        for k, v in (("type", "message"), ("created_at", "c"), ("text", "\u4f60\u597d"), ("payload", {"k": 1}),
+        for k, v in (("type", "message"), ("created_at", "c"), ("text", "\u4f60\u597d"),
+                     ("summary", "\u4f60\u597d"), ("payload_keys", ["k"]),
+                     ("reply_format", "summary-first; details by path/hash"),
                      ("agent_id", "kiro"), ("decision", "ask_user")):
             self.assertEqual(payload[k], v, k)
+        # The full request (including payload and long text) stays in local_path;
+        # the wake input never copies scripts or long prose into the event.
+        self.assertNotIn("payload", payload)
         self.assertTrue(payload["local_path"].endswith("/bridge/inbox/msg_20261112_000004.json"))
         self.assertTrue(payload["verdict_path"].endswith("/verdicts/msg_20261112_000004.json"))
         self.assertNotIn("alert", out)                            # alerts are bridge-alert-watch's job

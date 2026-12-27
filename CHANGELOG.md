@@ -1,6 +1,12 @@
 English | [中文](CHANGELOG.zh.md)
 
 # Changelog
+## Fewer review false triggers, confirmed-block popup and long-task handoff
+- Structured short request envelope plus file path/SHA-256 refs: `muse-call` adds `-Summary`/`-File`/`-RetryOf`; the hook wake payload no longer carries the full payload, script bodies or long imperative prose. Full details stay in the request file without deletion or redaction.
+- Guard retry chains and idempotency: a deadline with no begin writes a structured `error` final (unconfirmed cause, no popup) asking for a NEW request with `-RetryOf`; retries are limited to 2 and old IDs stay terminal. Only a confirmed `event_hook_input_refused` proof sets `blocked_review_required` and pops up Ao once per chain; exhausted unconfirmed retries stay visible only.
+- Heavy work: `guard.py handoff <id> --long` opens an `external` long task (default 7 days, outside the 600 s worker budget); the executor reports stage via `pulse --note`/`progress.json`, the patrol sends an `info` progress reply every 180 s, a 900 s heartbeat loss is a visible warning only, and the original ID gets the single final. Release-pipeline/guard/observer budgets are aligned at the 4-hour scale instead of 10-15 minute cutoffs.
+- PC observer: 300 s first deadline and long tasks follow the guard cap; **only** `blocked_review_required` pops up, while routine timeouts/slow starts/evidence issues/observer health write visible notices only, removing false popups; `muse-call -Status` adds `WATCH:BLOCKED_REVIEW_REQUIRES_AO`.
+
 ## Guard recovery and supervised jobs
 
 - Refuse repeated execution starts and delayed replies for held IDs. Keep queued items moving after a fetch failure and rotate receipt reconciliation.

@@ -183,8 +183,38 @@ try:
         req = json.load(f)
     p["type"] = req.get("type", "")
     p["created_at"] = req.get("created_at", "")
-    p["text"] = (req.get("text") or "")[:400]
-    p["payload"] = req.get("payload") or {}
+    payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+    env = payload.get("muselink") if isinstance(payload.get("muselink"), dict) else {}
+    summary = env.get("summary") if isinstance(env.get("summary"), str) else ""
+    if not summary:
+        summary = req.get("text") or ""
+    # Keep hook input short: summary + file references only. The full request
+    # (text, payload, details) stays in local_path for the worker to read after
+    # the wake passes review; never copy scripts or long prose into the wake.
+    p["text"] = " ".join(str(summary).split())[:280]
+    p["summary"] = p["text"]
+    p["payload_keys"] = sorted(str(k) for k in payload.keys() if k != "muselink")[:20]
+    files = env.get("files") if isinstance(env.get("files"), list) else []
+    refs = []
+    for item in files[:12]:
+        if not isinstance(item, dict):
+            continue
+        ref = {}
+        for k in ("path", "sha256", "size", "note", "role"):
+            v = item.get(k)
+            if isinstance(v, str):
+                ref[k] = v[:300]
+            elif isinstance(v, int) and not isinstance(v, bool):
+                ref[k] = v
+        if ref.get("path"):
+            refs.append(ref)
+    if refs:
+        p["files"] = refs
+    if isinstance(env.get("retry_of"), str) and env.get("retry_of"):
+        p["retry_of"] = env["retry_of"][:96]
+    if env:
+        p["envelope_format"] = env.get("format", 2)
+    p["reply_format"] = "summary-first; details by path/hash"
 except Exception as e:
     p["parse_error"] = str(e)
 if os.environ["HAVE_ID"] == "1":   # additive fields; the production prompt ignores them
@@ -197,6 +227,8 @@ if os.environ.get("GUARDED") == "1":
     p["bridge_home"] = os.environ["BRIDGE_HOME"]
     p["guard_worker_budget_secs"] = 390
     p["guard_job_budget_secs"] = 720
+    p["guard_long_job_budget_secs"] = 604800
+    p["guard_progress_secs"] = 180
     p["guard_protocol"] = os.path.join(os.path.dirname(os.environ["GUARD_CMD"]), "PROTOCOL.md")
 print(json.dumps(p, ensure_ascii=False))
 PYEOF

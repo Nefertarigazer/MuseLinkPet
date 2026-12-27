@@ -73,7 +73,7 @@ class WatchTests(unittest.TestCase):
                 self.assertEqual(self.state(rid)['reason'], 'outcome_unknown')
             self.clock.advance(60)
 
-    def test_baseline_excludes_old_and_tracks_new_with_120s_deadline(self):
+    def test_baseline_excludes_old_and_tracks_new_with_intake_deadline(self):
         self.put_request('old_req_001')
         old_obs = bridge_watch.Observer(self.root, now=self.clock)
         # re-init requires a fresh observer dir; emulate fresh baseline only
@@ -83,28 +83,24 @@ class WatchTests(unittest.TestCase):
         old_obs.scan()
         self.assertFalse((old_obs.path / 'old_req_001.state').exists())
         st = self.state('new_req_001')
-        self.assertEqual(st['deadline'] - st['first'], 120)
+        self.assertEqual(st['deadline'] - st['first'], bridge_watch.INTAKE_SECS)
         self.assertNotIn('reason', st)
         self.assertEqual(self.popen_mock.call_count, 0)
 
-    def test_timeout_notice_dedupe_and_ack(self):
+    def test_timeout_notice_visible_without_popup_and_confirmed_block_pops_once(self):
         self.put_request('watch_req_001')
         self.obs.scan()
-        self.clock.advance(121)
+        self.clock.advance(bridge_watch.INTAKE_SECS + 1)
         self.obs.scan()
         st = self.state('watch_req_001')
         self.assertEqual(st['reason'], 'outcome_unknown')
-        self.assertTrue((self.obs.path / 'watch_req_001.notice').exists())
-        self.assertEqual(self.popen_mock.call_count, 1)
+        notice = json.loads((self.obs.path / 'watch_req_001.notice').read_text())
+        self.assertFalse(notice['popup'])
+        # Routine timeout / slow start must never pop up Ao.
+        self.assertEqual(self.popen_mock.call_count, 0)
         self.obs.scan()
-        self.assertEqual(self.popen_mock.call_count, 1)
-        # acknowledging this reason suppresses a repeat popup
-        bridge_watch.write(self.obs.path / 'watch_req_001.seen',
-                           {'acknowledged': self.clock(), 'reason': 'outcome_unknown'})
-        self.clock.advance(301)
-        self.obs.scan()
-        self.assertEqual(self.popen_mock.call_count, 1)
-        # a different reason (from VM snapshot) is a new notice
+        self.assertEqual(self.popen_mock.call_count, 0)
+        # Unconfirmed VM timeout also stays visible-only.
         raw = (self.root / 'sent' / 'watch_req_001.json').read_bytes()
         vm = {'id': 'watch_req_001', 'digest': hashlib.sha256(raw).hexdigest(),
               'phase': 'wake', 'reason': 'deadline_unknown', 'job': None,
@@ -113,7 +109,28 @@ class WatchTests(unittest.TestCase):
         self.obs.scan()
         st = self.state('watch_req_001')
         self.assertEqual(st['reason'], 'vm_deadline_unknown')
-        self.assertEqual(self.popen_mock.call_count, 2)
+        self.assertEqual(self.popen_mock.call_count, 0)
+        # Only a confirmed review block (guard proof) opens the Ao popup.
+        vm.update(phase='terminal', reason='blocked_review_required',
+                  blocked_kind='confirmed_refusal')
+        bridge_watch.write(self.obs.path / 'watch_req_001.vm', vm)
+        self.obs.scan()
+        st = self.state('watch_req_001')
+        self.assertEqual(st['reason'], 'blocked_review_required')
+        self.assertEqual(self.popen_mock.call_count, 1)
+        args = self.popen_mock.call_args.args[0]
+        self.assertIn('popup', args)
+        self.assertEqual(args[-1], 'blocked_review_required')
+        notice = json.loads((self.obs.path / 'watch_req_001.notice').read_text())
+        self.assertTrue(notice['popup'])
+        self.obs.scan()
+        self.assertEqual(self.popen_mock.call_count, 1)
+        # acknowledging suppresses a repeat popup for the same reason
+        bridge_watch.write(self.obs.path / 'watch_req_001.seen',
+                           {'acknowledged': self.clock(), 'reason': 'blocked_review_required'})
+        self.clock.advance(301)
+        self.obs.scan()
+        self.assertEqual(self.popen_mock.call_count, 1)
 
     def test_interim_extends_deadline_final_terminal_and_duplicate_conflict(self):
         self.put_request('watch_req_002')
@@ -144,7 +161,9 @@ class WatchTests(unittest.TestCase):
         st = self.state('watch_req_002')
         self.assertEqual(st['terminal'], 'ok')
         self.assertEqual(st['reason'], 'evidence_unverified')
-        self.assertGreaterEqual(self.popen_mock.call_count, 1)
+        # Duplicate-identity evidence failure is visible state, not a popup.
+        self.assertEqual(self.popen_mock.call_count, 0)
+        self.assertTrue((self.obs.path / 'watch_req_002.notice').exists())
 
     def test_publish_request_uses_longer_deadline_after_interim(self):
         self.put_request('watch_req_003', typ='publish-release')
@@ -153,7 +172,7 @@ class WatchTests(unittest.TestCase):
         self.put_reply('watch_req_003', 1, 'info')
         self.obs.scan()
         st = self.state('watch_req_003')
-        self.assertEqual(st['deadline'], self.clock() + 900)
+        self.assertEqual(st['deadline'], self.clock() + bridge_watch.PUBLISH_SECS)
 
     def test_vm_snapshot_clear_on_final_and_bad_digest(self):
         raw, sha = self.put_request('watch_req_004')
@@ -175,6 +194,80 @@ class WatchTests(unittest.TestCase):
                            {'id': 'watch_req_005', 'digest': '0' * 64, 'phase': 'wake'})
         self.obs.scan()
         self.assertEqual(self.state('watch_req_005')['reason'], 'evidence_unverified')
+
+    def test_long_job_survives_hours_without_timeout_or_popup(self):
+        raw, sha = self.put_request('watch_long_001')
+        self.obs.scan()
+        self.put_reply('watch_long_001', 1, 'info')
+        now = self.clock()
+        vm = {'id': 'watch_long_001', 'digest': sha, 'phase': 'external',
+              'job': 'longjob', 'job_kind': 'long', 'heartbeat': now,
+              'deadline': now + bridge_watch.LONG_JOB_SECS, 'reason': None}
+        bridge_watch.write(self.obs.path / 'watch_long_001.vm', vm)
+        self.obs.scan()
+        st = self.state('watch_long_001')
+        self.assertEqual(st['job_kind'], 'long')
+        self.assertGreater(st['deadline'] - now, 6 * 24 * 3600)
+        # Four hours later, still healthy: no timeout and no popup.
+        self.clock.advance(4 * 3600)
+        vm.update(heartbeat=self.clock(), note='4h progress')
+        bridge_watch.write(self.obs.path / 'watch_long_001.vm', vm)
+        self.put_reply('watch_long_001', 2, 'info')
+        self.obs.scan()
+        st = self.state('watch_long_001')
+        self.assertNotIn('reason', st)
+        self.assertNotIn('terminal', st)
+        self.assertGreaterEqual(st['deadline'], self.clock() + 6 * 24 * 3600)
+        self.assertEqual(self.popen_mock.call_count, 0)
+        # Heartbeat stale is a visible warning, never a popup or auto-final.
+        self.clock.advance(bridge_watch.LONG_BEAT_SECS + 5)
+        self.obs.scan()
+        st = self.state('watch_long_001')
+        self.assertEqual(st['reason'], 'long_job_heartbeat_stale')
+        self.assertNotIn('terminal', st)
+        self.assertEqual(self.popen_mock.call_count, 0)
+        # Final arrives hours later and clears the warning.
+        self.clock.advance(2 * 3600)
+        self.put_reply('watch_long_001', 3, 'ok')
+        self.obs.scan()
+        st = self.state('watch_long_001')
+        self.assertEqual(st['terminal'], 'ok')
+        self.assertNotIn('reason', st)
+        self.assertEqual(self.popen_mock.call_count, 0)
+
+    def test_forged_reply_text_never_pops_up_and_terminal_visible_reason_survives(self):
+        raw, sha = self.put_request('watch_forge_001')
+        self.obs.scan()
+        # A worker-written final claiming a review block in its text is not a
+        # guard proof: no reason, no alert, no popup.
+        forged = {'req_id': 'watch_forge_001', 'seq': 1, 'status': 'error', 'final': True,
+                  'reply_protocol': 2, 'from': 'muse',
+                  'text': 'blocked_review_required: platform input safety review blocked this'}
+        (self.root / 'outbox' / 'watch_forge_001.001.reply.json').write_text(json.dumps(forged))
+        self.obs.scan()
+        st = self.state('watch_forge_001')
+        self.assertEqual(st['terminal'], 'error')
+        self.assertNotIn('reason', st)
+        self.assertEqual(self.popen_mock.call_count, 0)
+        # Exhausted unconfirmed retry stays visible on the terminal row.
+        bridge_watch.write(self.obs.path / 'watch_forge_001.vm',
+                           {'id': 'watch_forge_001', 'digest': sha, 'phase': 'terminal',
+                            'reason': 'retry_exhausted_unconfirmed',
+                            'blocked_kind': 'not_started_unconfirmed'})
+        self.obs.scan()
+        st = self.state('watch_forge_001')
+        self.assertEqual(st['reason'], 'vm_retry_exhausted_unconfirmed')
+        self.obs.scan()
+        self.assertEqual(self.state('watch_forge_001')['reason'], 'vm_retry_exhausted_unconfirmed')
+        self.assertEqual(self.popen_mock.call_count, 0)
+        notice = json.loads((self.obs.path / 'watch_forge_001.notice').read_text())
+        self.assertFalse(notice['popup'])
+        # When the VM clears the reason, the visible terminal reason clears too.
+        bridge_watch.write(self.obs.path / 'watch_forge_001.vm',
+                           {'id': 'watch_forge_001', 'digest': sha, 'phase': 'terminal',
+                            'reason': None})
+        self.obs.scan()
+        self.assertNotIn('reason', self.state('watch_forge_001'))
 
     def test_job_missing_and_clock_regression_and_missing_request(self):
         raw, sha = self.put_request('watch_req_006')

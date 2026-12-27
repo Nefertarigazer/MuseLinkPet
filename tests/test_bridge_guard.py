@@ -143,10 +143,19 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(g.claim('retry_req_001', 'wake'))
         self.assertFalse(g.claim('retry_req_001', 'wake'))
         self.assertFalse(g.reserve('retry_req_001', raw))
-        self.clock.advance(121)
-        g.tick()
-        self.assertEqual(g.get('retry_req_001')['reason'], 'deadline_unknown')
-        self.assertIsNone(g.get('retry_req_001')['terminal'])
+        self.clock.advance(181)
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            g.tick()
+        row = g.get('retry_req_001')
+        self.assertEqual(row['terminal'], 'error')
+        self.assertEqual(row['blocked_kind'], 'not_started_unconfirmed')
+        self.assertIsNone(row['reason'])  # no false popup marker
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
+            ('retry_req_001', guard.BLOCKED_REASON)).fetchone()[0], 0)
+        reply = (self.root / 'replies' / 'retry_req_001.000.reply.json').read_text()
+        self.assertIn('CAUSE: unconfirmed', reply)
+        self.assertIn('RETRYABLE: yes', reply)
 
     def test_begin_pulse_single_final_and_delivery_alert(self):
         g = self.new_guard()
@@ -231,7 +240,11 @@ class GuardTests(unittest.TestCase):
             self.assertTrue(g.observe_run('refuse_req_001', proof))
         row = g.get('refuse_req_001')
         self.assertEqual(row['terminal'], 'error')
+        self.assertEqual(row['blocked_kind'], 'confirmed_refusal')
+        self.assertEqual(row['reason'], guard.BLOCKED_REASON)
+        self.assertIn(guard.BLOCKED_REASON, [n['reason'] for n in g.status('refuse_req_001')['notices']])
         self.assertIn('event_hook_input_refused', (self.root / 'replies' / 'refuse_req_001.000.reply.json').read_text())
+        self.assertIn('RETRYABLE: yes', (self.root / 'replies' / 'refuse_req_001.000.reply.json').read_text())
         # a second final or changed ledger file is refused
         self.assertTrue(g.observe_run('refuse_req_001', proof))
         final_raw = (self.root / 'replies' / 'refuse_req_001.000.reply.json').read_bytes()
@@ -330,6 +343,177 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(row['terminal'], 'ok')
         self.assertEqual(g.db.execute('SELECT COUNT(*) FROM receipts WHERE id=?',
                                       ('probe_ok_001',)).fetchone()[0], 3)
+
+    def proof_for(self, rid, inv='event-hook-aaaa1111', worker='worker-bbbb2222'):
+        row = self.new_guard().get(rid)
+        return {
+            'req_id': rid, 'digest': row['worker_digest'],
+            'invocation_id': inv, 'worker_id': worker,
+            'execute_resolve_run_id': 'event-hook:' + inv,
+            'status': 'failed', 'last_error_stage': 'event_hook_input_refused',
+            'terminated': True, 'execute_started': False, 'handoff': False,
+            'other_run': False, 'effects': False, 'prior_final': False,
+            'matches': 1, 'unique': True,
+        }
+
+    def make_retry(self, rid, parent, extra=None):
+        raw = self.request(rid, text='short summary', extra=dict(
+            payload={'muselink': {'format': 2, 'summary': 'short summary',
+                                  'files': [], 'retry_of': parent}}))
+        self.assertTrue(self.new_guard().reserve(rid, raw))
+        self.assertTrue(self.new_guard().claim(rid, 'wake'))
+        return raw
+
+    def test_retry_chain_bounded_popup_once_and_old_id_never_reopens(self):
+        g = self.new_guard()
+        g.init([])
+        self.assertTrue(g.reserve('chain0_001', self.request('chain0_001')))
+        self.assertTrue(g.claim('chain0_001', 'wake'))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertTrue(g.observe_run('chain0_001', self.proof_for('chain0_001')))
+            row0 = g.get('chain0_001')
+            self.assertEqual(row0['reason'], guard.BLOCKED_REASON)
+            self.assertFalse(g.begin('chain0_001'))  # terminal; late worker refused
+        self.make_retry('chain1_001', 'chain0_001')
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertTrue(g.observe_run('chain1_001', self.proof_for(
+                'chain1_001', 'event-hook-aaaa3333', 'worker-bbbb4444')))
+        row1 = g.get('chain1_001')
+        self.assertEqual(row1['retry_root'], 'chain0_001')
+        self.assertEqual(row1['retry_no'], 1)
+        self.assertEqual(row1['terminal'], 'error')
+        # The first confirmed block already notified Ao for this chain.
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
+            ('chain1_001', guard.BLOCKED_REASON)).fetchone()[0], 0)
+        self.make_retry('chain2_001', 'chain1_001')
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertTrue(g.observe_run('chain2_001', self.proof_for(
+                'chain2_001', 'event-hook-aaaa5555', 'worker-bbbb6666')))
+        self.assertEqual(g.get('chain2_001')['retry_no'], 2)
+        self.assertIn('RETRYABLE: no', (self.root / 'replies' /
+                                        'chain2_001.000.reply.json').read_text())
+        # Attempt 3 is beyond the bounded rephrase budget: begin refuses and
+        # writes a final without letting business work run.
+        self.make_retry('chain3_001', 'chain2_001')
+        self.assertEqual(g.get('chain3_001')['retry_no'], 3)
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertFalse(g.begin('chain3_001'))
+        self.assertEqual(g.get('chain3_001')['terminal'], 'error')
+        self.assertIn('retry_limit_exceeded', (self.root / 'replies' /
+                                               'chain3_001.000.reply.json').read_text())
+        self.assertEqual(g.get('chain0_001')['terminal'], 'error')
+
+    def test_unconfirmed_exhausted_retries_visible_not_popup(self):
+        g = self.new_guard()
+        g.init([])
+        self.assertTrue(g.reserve('unc0_001', self.request('unc0_001')))
+        self.assertTrue(g.claim('unc0_001', 'wake'))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.clock.advance(181)
+            g.tick()
+            self.assertEqual(g.get('unc0_001')['blocked_kind'], 'not_started_unconfirmed')
+            self.make_retry('unc1_001', 'unc0_001')
+            self.clock.advance(181)
+            g.tick()
+            self.make_retry('unc2_001', 'unc1_001')
+            self.clock.advance(181)
+            g.tick()
+        row = g.get('unc2_001')
+        self.assertEqual(row['retry_no'], 2)
+        self.assertEqual(row['terminal'], 'error')
+        self.assertEqual(row['blocked_kind'], 'not_started_unconfirmed')
+        reply = (self.root / 'replies' / 'unc2_001.000.reply.json').read_text()
+        self.assertIn('RETRYABLE: no', reply)
+        self.assertIn('NOT a confirmed safety-review block', reply)
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE reason=?', (guard.BLOCKED_REASON,)).fetchone()[0], 0)
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
+            ('unc2_001', 'retry_exhausted_unconfirmed')).fetchone()[0], 1)
+
+    def test_late_begin_is_slow_worker_not_review_block(self):
+        g = self.new_guard()
+        g.init([])
+        self.assertTrue(g.reserve('late_001', self.request('late_001')))
+        self.assertTrue(g.claim('late_001', 'wake'))
+        self.clock.advance(181)
+        self.assertFalse(g.begin('late_001'))
+        self.assertEqual(g.db.execute(
+            "SELECT COUNT(*) FROM events WHERE id=? AND kind='late_begin'",
+            ('late_001',)).fetchone()[0], 1)
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            g.tick()
+        row = g.get('late_001')
+        self.assertEqual(row['terminal'], 'error')
+        self.assertEqual(row['blocked_kind'], 'late_worker')
+        text = (self.root / 'replies' / 'late_001.000.reply.json').read_text()
+        self.assertIn('NOT a confirmed safety-review block', text)
+        self.assertIn('RETRYABLE: yes', text)
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
+            ('late_001', guard.BLOCKED_REASON)).fetchone()[0], 0)
+
+    def test_long_handoff_runs_hours_with_bridge_progress_and_single_final(self):
+        g = self.new_guard()
+        g.init([])
+        self.assertTrue(g.reserve('long_001', self.request('long_001', text='big task')))
+        self.assertTrue(g.claim('long_001', 'wake'))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertTrue(g.begin('long_001'))
+            self.assertTrue(g.handoff('long_001', long_mode=True))
+            row = g.get('long_001')
+            self.assertEqual(row['phase'], 'external')
+            self.assertEqual(row['job_kind'], 'long')
+            self.assertGreater(row['deadline'] - row['started'], 6 * 24 * 3600)
+            self.assertTrue(g.pulse('long_001', 'stage: collecting sources'))
+            self.clock.advance(180)
+            g.tick()
+            reply = (self.root / 'replies' / 'long_001.002.reply.json').read_text()
+            self.assertIn('PROGRESS: 1', reply)
+            self.assertIn('stage: collecting sources', reply)
+            self.assertEqual(g.get('long_001')['terminal'], None)
+            # 4 hours later the request is still open, not killed by 600/720s.
+            self.clock.advance(4 * 3600)
+            jobdir = self.root / 'guard' / g.get('long_001')['job']
+            intent = json.loads((jobdir / 'intent.json').read_text())
+            probe_job.write(jobdir / 'progress.json', dict(
+                intent, heartbeat=self.clock(), stage='stage: 4h checkpoint'))
+            g.tick()
+            self.assertIsNone(g.get('long_001')['terminal'])
+            self.assertGreaterEqual(g.get('long_001')['progress_no'], 2)
+            replies = sorted((self.root / 'replies').glob('long_001.*.reply.json'))
+            self.assertGreaterEqual(len(replies), 4)
+            last_info = json.loads(replies[-1].read_text())
+            self.assertEqual(last_info['status'], 'info')
+            self.assertGreaterEqual(int(last_info['text'].split('ELAPSED_SECS: ')[1]
+                                           .split('\n')[0]), 14400)
+            self.assertTrue(g.send('long_001', 'ok', 'hours-long task done', 'final'))
+            n_before = len(list((self.root / 'replies').glob('long_001.*.reply.json')))
+            self.clock.advance(180)
+            g.tick()
+            self.assertEqual(len(list((self.root / 'replies').glob('long_001.*.reply.json'))),
+                             n_before)
+            self.assertEqual(g.get('long_001')['terminal'], 'ok')
+            self.assertEqual(g.db.execute(
+                "SELECT COUNT(*) FROM receipts WHERE id='long_001' AND status='ok'").fetchone()[0], 1)
+
+    def test_proof_inbox_ingestion_marks_confirmed_block(self):
+        g = self.new_guard()
+        g.init([])
+        self.assertTrue(g.reserve('inboxproof_001', self.request('inboxproof_001')))
+        self.assertTrue(g.claim('inboxproof_001', 'wake'))
+        proof = self.proof_for('inboxproof_001')
+        folder = self.root / 'guard' / 'proofs'
+        folder.mkdir()
+        (folder / 'inboxproof_001.json').write_text(json.dumps(proof))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            g.tick()
+        row = g.get('inboxproof_001')
+        self.assertEqual(row['terminal'], 'error')
+        self.assertEqual(row['blocked_kind'], 'confirmed_refusal')
+        self.assertEqual(row['reason'], guard.BLOCKED_REASON)
+        self.assertTrue((folder / 'done' / 'inboxproof_001.json').exists())
 
     def test_probe_job_budget_exclusive_start_and_cancel(self):
         d = Path(tempfile.mkdtemp(dir=self.root))

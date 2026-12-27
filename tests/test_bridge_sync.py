@@ -76,8 +76,9 @@ class SyncTests(unittest.TestCase):
         snap = [c for c in calls if c[0] == 'snapshot']
         self.assertEqual(len(snap), 1)
         meta = json.loads(snap[0][3])
-        self.assertEqual(set(meta), {'id', 'digest', 'phase', 'job', 'heartbeat',
-                                     'deadline', 'reason', 'run'})
+        self.assertEqual(set(meta), {'id', 'digest', 'phase', 'job', 'job_kind',
+                                     'heartbeat', 'deadline', 'reason', 'run', 'note',
+                                     'retry_root', 'retry_no', 'blocked_kind'})
         self.assertNotIn('body-data', snap[0][3])
         receipts = [c for c in calls if c[0] == 'receipt']
         self.assertEqual([c[2] for c in receipts],

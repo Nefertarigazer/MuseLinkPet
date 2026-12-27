@@ -1,6 +1,12 @@
 [English](CHANGELOG.md) | 中文
 
 # 变更记录
+## 防误触审查、确证拦截弹窗与长任务交接
+- 请求信封改为结构化短摘要 + 文件路径/SHA-256 索引：`muse-call` 新增 `-Summary`/`-File`/`-RetryOf`，hook 唤醒载荷不再携带完整 payload、脚本全文或长祈使散文；完整细节保留在请求文件，不删减不脱敏。
+- 护栏新增重试链与幂等：无 begin 到截止写结构化 `error` 终局（原因未证实，不弹窗），请请求方以新号 + `-RetryOf` 重发；最多 2 次重试，原号终局不可复活。确证 `event_hook_input_refused` 才标记 `blocked_review_required` 并每链弹窗一次；未确证重试用尽只保留可见状态。
+- 重活路径：`guard.py handoff <id> --long` 将请求交接为 `external` 长任务（默认 7 天，不占 600 秒 worker 预算）；执行者 `pulse --note`/`progress.json` 报阶段，巡检每 180 秒自动发 `info` 进度，900 秒心跳失联仅可见告警，完成由原号唯一终局。发版流水线/护栏/观察器预算统一为 4 小时量级，不再用 10–15 分钟超时误判。
+- PC 观察器：首截止 300 秒、长任务按护栏上限运行；**只有** `blocked_review_required` 弹窗，普通超时/慢启动/证据问题/观察器异常只写可见通知，消除误弹；`muse-call -Status` 增加 `WATCH:BLOCKED_REVIEW_REQUIRES_AO`。
+
 ## 护栏恢复与受监督作业
 
 - 拒绝重复开始执行和基线旧号的迟到回信。队首取件失败后继续巡检后续请求，轮流核对回执。

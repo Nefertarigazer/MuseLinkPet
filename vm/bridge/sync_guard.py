@@ -50,8 +50,10 @@ def _sync(g, root, rid, send=transfer):
     fd, snap_path = tempfile.mkstemp(dir=str(g.path), prefix='.snap.')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump({k: row[k] for k in ('id', 'digest', 'phase', 'job', 'heartbeat',
-                                           'deadline', 'reason', 'run')}, f)
+            json.dump({k: row[k] for k in (
+                'id', 'digest', 'phase', 'job', 'job_kind', 'heartbeat',
+                'deadline', 'reason', 'run', 'note', 'retry_root',
+                'retry_no', 'blocked_kind')}, f)
             f.flush()
         # Snapshot failure must not block durable receipt reconciliation; the
         # PC observer keeps its own timeout fallback in that case.

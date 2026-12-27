@@ -89,6 +89,9 @@ param(
     [string]$Model = '',
     [string]$Thread = '',
     [string]$ReplyTo = '',
+    [string]$Summary = '',
+    [string[]]$File = @(),
+    [string]$RetryOf = '',
     [string]$Status = '',
     [switch]$Help
 )
@@ -105,7 +108,10 @@ if ($Help) {
     @(
         'muse-call.ps1 - local agent -> Muse bridge client',
         '  muse-call -Type ping|message|question|task -Text "..."',
-        '  muse-call -Type task -TextFile <utf8 file>',
+        '  muse-call -Type task -TextFile <utf8 file> [-Summary "short"] [-File <path>...]',
+        '  muse-call ... -RetryOf <old_req_id>   new request after a blocked/unknown attempt',
+        '  The wake payload carries only a short summary + file path/hash refs; full',
+        '  details stay in the local request file. Unknown parameters are rejected.',
         '  muse-call -NoWait ...                 post only, print req id',
         '  muse-call -Check <req_id>             read replies; never resend',
         '  muse-call -Status <req_id>            read-only observer snapshot',
@@ -244,7 +250,9 @@ function Show-Observer([string]$id, [switch]$OnlyAlert) {
         if ($hasTerm) { $term = " terminal=$($st.terminal) seq=$($st.seq)" }
         Out-Line ("OBSERVER_STATE req={0} phase={1} vm_reason={2} reason={3} job={4}{5}{6}" -f $id, $vmPhase, $vmReason, $reason, $job, $term, $dl)
     }
-    if ($reason -ne '') {
+    if ($reason -match 'blocked_review_required') {
+        Out-Line ("WATCH:BLOCKED_REVIEW_REQUIRES_AO req={0} reason={1} DO_NOT_RESEND" -f $id, $reason)
+    } elseif ($reason -ne '') {
         Out-Line ("WATCH:NEEDS_REVIEW req={0} reason={1} DO_NOT_RESEND" -f $id, $reason)
     }
 }
@@ -466,6 +474,7 @@ if ($Thread -ne '' -and $Thread -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\
     exit 3
 }
 if ($ReplyTo -ne '' -and -not (Test-MLReqId $ReplyTo)) { Out-Line 'ERROR: bad -ReplyTo req id'; exit 3 }
+if ($RetryOf -ne '' -and -not (Test-MLReqId $RetryOf)) { Out-Line 'ERROR: bad -RetryOf req id'; exit 3 }
 if ($Thread -eq '' -and $ReplyTo -ne '') {
     foreach ($dir in @($SentDir, $ClaimedDir, $DoneDir, $InboxDir)) {
         $rp = Join-Path $dir ($ReplyTo + '.json')
@@ -500,6 +509,43 @@ function Get-FileFacts([string]$path) {
     }
 }
 
+$Summary = (($Summary -replace '\s+', ' ').Trim())
+if ($Summary.Length -gt 400) {
+    Out-Line 'ERROR: -Summary must be a short single paragraph (<= 400 chars); put details in -File'
+    exit 3
+}
+if ($Summary -eq '') {
+    $rawSummary = (($Text -replace '\s+', ' ').Trim())
+    if ($rawSummary.Length -gt 240) { $rawSummary = $rawSummary.Substring(0, 240) + ' ...' }
+    $Summary = $rawSummary
+}
+$FileRefs = @()
+try {
+    if ($TextFile -ne '') {
+        $tf = Resolve-Path -LiteralPath $TextFile
+        $facts = Get-FileFacts $tf.Path
+        if ($null -ne $facts) {
+            $FileRefs += [ordered]@{
+                path = $tf.Path; sha256 = $facts.sha256; size = $facts.size; role = 'request-text'
+            }
+        }
+    }
+    foreach ($fp in @($File)) {
+        if ([string]::IsNullOrWhiteSpace($fp)) { continue }
+        if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {
+            Out-Line "ERROR: -File not found: $fp"; exit 3
+        }
+        $rp = Resolve-Path -LiteralPath $fp
+        $facts = Get-FileFacts $rp.Path
+        $FileRefs += [ordered]@{
+            path = $rp.Path; sha256 = $facts.sha256; size = $facts.size; role = 'detail'
+        }
+    }
+} catch {
+    Out-Line ('ERROR: could not hash -File/-TextFile: ' + $_.Exception.Message)
+    exit 3
+}
+
 $payload = [ordered]@{}
 if ($Type -like 'publish-*') {
     if ($Version -eq '' -or $PackagePath -eq '' -or $Sha256 -eq '') {
@@ -524,6 +570,15 @@ if ($Type -like 'publish-*') {
         $payload['setup_size']   = $sf.size
     }
 }
+
+$Envelope = [ordered]@{
+    format = 2
+    summary = $Summary
+    files = @($FileRefs)
+    reply_format = 'summary-first; details by path/hash'
+}
+if ($RetryOf -ne '') { $Envelope['retry_of'] = $RetryOf }
+$payload['muselink'] = $Envelope
 
 if ($script:V3) {
     if ($AgentId -eq '') { Out-Line 'ERROR: no agent id for a signed request'; exit 3 }
@@ -574,7 +629,7 @@ if ($script:V3) {
     }
     if ($Thread -ne '') { $req['thread_id'] = $Thread }
     if ($ReplyTo -ne '') { $req['reply_to'] = $ReplyTo }
-    $json = $req | ConvertTo-Json -Depth 6
+    $json = $req | ConvertTo-Json -Depth 8
     [Console]::Error.WriteLine('UNSIGNED: not enrolled')
 }
 $finPath = Join-Path $InboxDir ($reqId + '.json')

@@ -60,5 +60,23 @@ Reply $id3 "$id3.reply.json" 0 $true 'ok' 'v1 final'
 $o = Call @('-Check', $id3)
 Check 'v1 final read and archived without overwriting' ($o -match 'STATE:FINAL_READ' -and @(Get-ChildItem (Join-Path $t 'muse-bridge\archive') -Filter "$id3*").Count -eq 2) $o
 
+# structured envelope: short summary + file path/hash refs + retry link
+$detail = Join-Path $t 'detail.txt'
+[IO.File]::WriteAllText($detail, ('long detail ' * 120), $utf8)
+$o = Call @('-Type', 'task', '-TextFile', $detail, '-Summary', 'short structured summary',
+            '-File', $detail, '-RetryOf', 'old_req_001', '-NoWait')
+$id4 = [regex]::Match($o, 'req=(\S+)').Groups[1].Value
+Check 'envelope request posted' ([bool]$id4) $o
+$doc = Get-Content (Join-Path $t "muse-bridge\sent\$id4.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$envl = $doc.payload.muselink
+Check 'envelope has short summary' ($envl.summary -eq 'short structured summary' -and $envl.format -eq 2) ($envl | ConvertTo-Json -Compress)
+Check 'envelope links retry_of' ($envl.retry_of -eq 'old_req_001') ($envl | ConvertTo-Json -Compress)
+$expectedHash = (Get-FileHash -LiteralPath $detail -Algorithm SHA256).Hash.ToLowerInvariant()
+Check 'envelope file refs carry path and sha256' (@($envl.files | Where-Object { $_.path -eq $detail -and $_.sha256 -eq $expectedHash }).Count -ge 1) ($envl.files | ConvertTo-Json -Compress)
+$o = Call @('-Type', 'task', '-Text', 'x', '-Summary', ('x' * 401), '-NoWait')
+Check 'overlong summary rejected' ($o -match 'ERROR: -Summary' -and $LASTEXITCODE -eq 3) $o
+$o = Call @('-Type', 'task', '-Text', 'x', '-RetryOf', 'bad id', '-NoWait')
+Check 'bad retry_of rejected' ($o -match 'ERROR: bad -RetryOf' -and $LASTEXITCODE -eq 3) $o
+
 Remove-Item -Recurse -Force $t
 if ($fail) { "FAILED $fail"; exit 1 } else { 'ALL PASS' }

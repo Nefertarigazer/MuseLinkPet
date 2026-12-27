@@ -22,12 +22,19 @@ ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{2,95}')
 HERE = Path(__file__).resolve().parent
 DIRS = ('sent', 'inbox', 'claimed', 'pending', 'rejected', 'done')
 SAFE = re.compile(r'[A-Za-z0-9_]{1,60}')
-INTAKE_SECS = 120
+INTAKE_SECS = 300          # covers hook poll + 180s worker intake + transfer
 INFO_SECS = 390
-PUBLISH_SECS = 900
-JOB_SECS = 720
+PUBLISH_SECS = 4 * 3600 + 360  # hours-scale release pipeline cap, aligned with the guard
+JOB_SECS = 720             # fixed endurance probe only
 JOB_BEAT_SECS = 75
+LONG_BEAT_SECS = 900       # long tasks: visible warning only, never popup/kill
+LONG_JOB_SECS = 7 * 24 * 3600
 OBSERVER_STALE_SECS = 45
+# Popup is reserved for a proven, confirmed input-review block that needs Ao.
+# Routine timeouts, slow starts, long work, probe progress and observer health
+# failures stay as visible state/notice only and must never pop up Ao.
+POPUP_REASONS = {'blocked_review_required'}
+TERMINAL_VISIBLE_REASONS = {'retry_limit_reached', 'retry_exhausted_unconfirmed'}
 PUBLISH_TYPES = {'publish-release', 'publish-voicebridge'}
 
 
@@ -77,10 +84,20 @@ def popup(directory, rid, reason):
     user = ctypes.windll.user32
     if user.FindWindowW(None, title):
         return
-    text = ('MuseLink test / 联调测试\n' if rid.startswith('test_') else '') + (
-        rid + '\n' + reason + '\n未确认结果，请按原号核查，不要重发。\n'
-        'Outcome unconfirmed. Check this ID. Do not resend.\n'
-        'muse-call.cmd -Status ' + rid)
+    if reason in POPUP_REASONS:
+        body = (
+            '平台输入安全审查已确证拦截此请求（未执行）。\n'
+            'Confirmed platform input safety review block before execution.\n'
+            '需要 Ao 审核/放行；不会自动重试或自动执行。\n'
+            'Requires Ao review/release; no automatic retry or execution.\n'
+            'reason=' + reason + '\n'
+            'muse-call.cmd -Status ' + rid)
+    else:
+        body = (
+            rid + '\n' + reason + '\n需要核查；这不是已确认的安全审查拦截。\n'
+            'Needs review; this is NOT a confirmed safety-review block.\n'
+            'muse-call.cmd -Status ' + rid)
+    text = ('MuseLink test / 联调测试\n' if rid.startswith('test_') else '') + rid + '\n' + body
     if user.MessageBoxW(None, text, title, 0x40030) == 1:
         write(directory / (rid + '.seen'), {'acknowledged': time.time(), 'reason': reason})
 
@@ -148,6 +165,12 @@ class Observer:
             return
         if read(self.path / (rid + '.seen'), {}).get('reason') == reason:
             return
+        eligible = reason in POPUP_REASONS
+        if not eligible:
+            # Visible notice/state only; never a false popup to Ao.
+            write(path, {'attempt': self.now(), 'reason': reason,
+                         'already_open': False, 'popup': False})
+            return
         title = 'MuseLink | ' + rid
         try:
             shown = bool(ctypes.windll.user32.FindWindowW(None, title))
@@ -157,7 +180,8 @@ class Observer:
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(self.root),
                               'popup', rid, reason],
                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        write(path, {'attempt': self.now(), 'reason': reason, 'already_open': shown})
+        write(path, {'attempt': self.now(), 'reason': reason, 'already_open': shown,
+                     'popup': True})
 
     def scan(self, notify=True):
         baseline = read(self.path / 'baseline.json')
@@ -224,9 +248,16 @@ class Observer:
             if remote.get('digest') != sha or remote.get('id') != rid:
                 raise ValueError
             state['vm'] = {k: remote.get(k) for k in
-                           ('phase', 'heartbeat', 'deadline', 'job', 'reason', 'run')}
-            if isinstance(remote.get('reason'), str) and SAFE.fullmatch(remote['reason']):
-                state['reason'] = 'vm_' + remote['reason']
+                           ('phase', 'heartbeat', 'deadline', 'job', 'job_kind',
+                            'reason', 'run', 'blocked_kind', 'retry_root',
+                            'retry_no', 'note')}
+            rr = remote.get('reason')
+            if rr in POPUP_REASONS:
+                state['reason'] = rr
+            elif isinstance(rr, str) and SAFE.fullmatch(rr):
+                state['reason'] = 'vm_' + rr
+            elif str(state.get('reason', '')).startswith('vm_'):
+                state.pop('reason', None)
         for directory in ('outbox', 'archive'):
             folder = self.root / directory
             if not folder.is_dir():
@@ -265,20 +296,53 @@ class Observer:
                     state['deadline'] = now + (PUBLISH_SECS if publish else INFO_SECS)
                 state['replies'][key] = dict(sha=checksum, status=status, arrival=now)
         if state.get('terminal'):
-            if state.get('reason', '').startswith('vm_') \
-                    and remote.get('reason') != 'digest_conflict':
+            rr = remote.get('reason')
+            if rr in POPUP_REASONS:
+                state['reason'] = rr
+            elif rr in TERMINAL_VISIBLE_REASONS:
+                # Terminal visible VM state (retry budget exhausted/unconfirmed);
+                # never a popup.
+                state['reason'] = 'vm_' + rr
+            elif state.get('reason', '').startswith('vm_'):
                 state.pop('reason', None)
             return state
         if remote.get('job') and remote.get('phase') == 'external':
-            # A verified handoff has its own fixed budget. Never extend
-            # that budget on later pulses or on an observer restart.
-            state['deadline'] = state.setdefault('job_deadline', now + JOB_SECS)
-            if state.get('last_job_beat') != remote.get('heartbeat'):
-                state.update(last_job_beat=remote.get('heartbeat'), beat_observed=now)
-            if now - state.get('beat_observed', state['first']) > JOB_BEAT_SECS:
-                state['reason'] = 'job_missing'
-            if now >= state['job_deadline']:
-                state.setdefault('reason', 'outcome_unknown')
+            if remote.get('job_kind') == 'long' or state.get('job_kind') == 'long':
+                # A handed-off long task is bounded by hours/days, not by the
+                # 600 s worker or 720 s probe budget. Progress infos and the
+                # bridge-side 180 s cadence keep it alive; heartbeat loss is a
+                # visible warning only, never a popup or final.
+                state['job_kind'] = 'long'
+                dl = remote.get('deadline')
+                if isinstance(dl, (int, float)) and not isinstance(dl, bool):
+                    state['deadline'] = dl
+                    state['job_deadline'] = dl
+                else:
+                    state['deadline'] = max(state.get('deadline', 0),
+                                            now + LONG_JOB_SECS)
+                if state.get('last_job_beat') != remote.get('heartbeat'):
+                    state.update(last_job_beat=remote.get('heartbeat'),
+                                 beat_observed=now)
+                    if state.get('reason') == 'long_job_heartbeat_stale':
+                        state.pop('reason', None)
+                if now - state.get('beat_observed', state['first']) > LONG_BEAT_SECS:
+                    state.setdefault('reason', 'long_job_heartbeat_stale')
+                elif state.get('reason') in ('long_job_heartbeat_stale', 'outcome_unknown'):
+                    # A fresh verified long-job heartbeat recovers earlier
+                    # visible timeout/stale warnings.
+                    state.pop('reason', None)
+                if now >= state['deadline']:
+                    state.setdefault('reason', 'outcome_unknown')
+            else:
+                # A verified fixed-probe handoff has its own fixed budget.
+                # Never extend that budget on later pulses or after restart.
+                state['deadline'] = state.setdefault('job_deadline', now + JOB_SECS)
+                if state.get('last_job_beat') != remote.get('heartbeat'):
+                    state.update(last_job_beat=remote.get('heartbeat'), beat_observed=now)
+                if now - state.get('beat_observed', state['first']) > JOB_BEAT_SECS:
+                    state['reason'] = 'job_missing'
+                if now >= state['job_deadline']:
+                    state.setdefault('reason', 'outcome_unknown')
         if now < state['first']:
             state.setdefault('reason', 'clock_changed')
         elif now >= state['deadline']:
