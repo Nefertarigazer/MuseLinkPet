@@ -149,34 +149,46 @@ def _guard():
 
 
 def _pipeline_heartbeat(g, req_id, stop):
+    # The caller's SQLite connection belongs to its own thread.
     while not stop.wait(20):
         try:
-            g.pulse(req_id)
-        except Exception:
-            pass
+            heartbeat = _guard()
+            try:
+                if not heartbeat.pulse(req_id):
+                    return
+            finally:
+                heartbeat.close()
+        except Exception as exc:
+            log(f"pipeline heartbeat {req_id}: {type(exc).__name__}")
 
 
 def process_publish(path, name, req_id):
+    g = _guard() if guard_on() else None
+    try:
+        return _process_publish(path, name, req_id, g)
+    finally:
+        if g is not None:
+            g.close()
+
+
+def _process_publish(path, name, req_id, g):
     working_path = os.path.join(WORKING, name)
-    g = None
-    if guard_on():
-        try:
-            g = _guard()
-        except Exception as e:
-            log(f"guard unavailable for publish {req_id}: {e}")
-            return
+    # Held IDs and files staged by the router must never be moved. Persist
+    # the unique start intent before rename. Unknowns stay for review.
+    if g is not None and (os.path.exists(working_path) or not g.pipeline(req_id, path)):
+        return
     try:
         os.rename(path, working_path)
     except OSError:
-        return  # someone else claimed it first
+        if g is not None:
+            g.alert(req_id, "pipeline_move_unknown")
+        return
     if g is not None:
-        try:
-            if not g.pipeline(req_id, working_path):
-                log(f"pipeline {req_id} not started (guard state); kept in working for review")
+        import hashlib
+        with open(working_path, "rb") as stream:
+            if hashlib.sha256(stream.read()).hexdigest() != g.get(req_id)["worker_digest"]:
+                g.alert(req_id, "digest_conflict")
                 return
-        except Exception as e:
-            log(f"guard pipeline check failed for {req_id}: {e}")
-            return
     log(f"claimed {req_id} for pipeline")
     if not send_reply(req_id, "info",
                       "Release request received; the resident pipeline has taken it (version guard, "
@@ -189,6 +201,7 @@ def process_publish(path, name, req_id):
                 g.alert(req_id, "ack_unconfirmed")
             except Exception:
                 pass
+            return
     stop = threading.Event()
     if g is not None:
         threading.Thread(target=_pipeline_heartbeat, args=(g, req_id, stop),
@@ -220,7 +233,7 @@ def process_publish(path, name, req_id):
     if g is not None:
         try:
             row = g.get(req_id)
-            if not row or (not row["terminal"] and not row["reason"]):
+            if not row or not row["terminal"]:
                 g.alert(req_id, "pipeline_no_final")
                 log(f"pipeline {req_id} returned without a final reply; kept for review")
                 return
@@ -370,6 +383,41 @@ def poll_enroll():
         log(f"could not start enroll-pending: {e}")
 
 
+def pending_batch(g, cursor, futures):
+    # Round robin over all outstanding IDs. Old unresolved jobs must not
+    # monopolize the sync pool or prevent receipt recovery for newer work.
+    free = 12 - len(futures)
+    if free <= 0:
+        return []
+    rows = g.db.execute(
+        "SELECT id FROM requests WHERE terminal IS NULL OR delivered IS NULL "
+        "ORDER BY (id<=?), id LIMIT 12", (cursor,)).fetchall()
+    return [r[0] for r in rows if r[0] not in futures][:free]
+
+
+def _probe_child(rid, path, deadline):
+    # No shell, request text or executable from a request. The child is
+    # inside the resident service cgroup, with a non-renewable timeout.
+    try:
+        remaining = deadline - time.time()
+        if not 610 <= remaining <= 720:
+            raise ValueError("probe outside budget")
+        subprocess.run([sys.executable, "-I", os.path.join(VM_DIR, "bridge", "probe_job.py"),
+                        str(path)], timeout=remaining, check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        g = _guard()
+        try:
+            g.alert(rid, "job_process_lost")
+        finally:
+            g.close()
+
+
+def _start_probe(rid, path, deadline):
+    threading.Thread(target=_probe_child, args=(rid, path, deadline),
+                     name="guard-probe", daemon=True).start()
+
+
 def guard_thread():
     """Resident patrol + receipt sync, independent of the event worker.
 
@@ -378,6 +426,7 @@ def guard_thread():
     the marker restores the legacy behaviour without touching state.
     """
     futures = {}
+    cursor = ""
     pool = None
     sync_guard = None
     while True:
@@ -391,6 +440,7 @@ def guard_thread():
                 g = _guard()
                 try:
                     g.tick()
+                    g.dispatch_probes(_start_probe)
                     for rid, fut in list(futures.items()):
                         if fut.done():
                             try:
@@ -401,14 +451,9 @@ def guard_thread():
                                 except Exception:
                                     pass
                             futures.pop(rid, None)
-                    rows = g.db.execute(
-                        "SELECT id FROM requests WHERE terminal IS NULL OR delivered IS NULL "
-                        "ORDER BY received LIMIT 32").fetchall()
-                    for row in rows:
-                        rid = row[0]
-                        if rid not in futures and len(futures) < 12:
-                            fut = pool.submit(sync_guard.sync, BASE, rid)
-                            futures[rid] = fut
+                    for rid in pending_batch(g, cursor, futures):
+                        futures[rid] = pool.submit(sync_guard.sync, BASE, rid)
+                        cursor = rid
                 finally:
                     g.close()
         except Exception as e:

@@ -296,36 +296,20 @@ class Guard:
             return False
         now = self.clock()
         sha = digest(raw)
-        started_now = False
+        # begin grants permission to execute. A successful earlier ACK never
+        # authorizes a second caller, even after a restart.
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            row = self.get(rid)
-            if not row or row['terminal'] or row['reason']:
+            if not self.db.execute("""UPDATE requests SET started=?,heartbeat=?,deadline=?,
+                phase='executing' WHERE id=? AND phase='wake' AND started IS NULL
+                AND terminal IS NULL AND reason IS NULL AND claimed<=? AND deadline>?
+                AND worker_digest=?""", (now, now, now + SHORT_BUDGET, rid, now, now, sha)).rowcount:
                 return False
-            if row['phase'] == 'executing' and row['started'] is not None:
-                if row['worker_digest'] != sha:
-                    return False
-                # Idempotent retry of begin: never create a second ack.
-                if self.db.execute('SELECT state FROM actions WHERE id=? AND kind=?',
-                                   (rid, 'ack')).fetchone() is not None:
-                    pass
-                else:
-                    return False
-            else:
-                if (row['phase'] != 'wake' or row['started'] is not None
-                        or row['deadline'] is None or now > row['deadline']
-                        or row['claimed'] is None or row['claimed'] > now
-                        or row['worker_digest'] != sha):
-                    return False
-                self.db.execute('''UPDATE requests SET started=?,heartbeat=?,deadline=?,
-                                   phase='executing' WHERE id=?''',
-                                (now, now, now + SHORT_BUDGET, rid))
-                self.event(rid, 'begin_intent')
-                started_now = True
+            self.event(rid, 'begin_intent')
         if not self.send(rid, 'info', 'Received. Check with the original request ID.', 'ack'):
             self.alert(rid, 'ack_unconfirmed')
             return False
-        if not self.pulse(rid) and started_now:
+        if not self.pulse(rid):
             # pulse only fails on a backwards clock; keep the phase but alert.
             self.alert(rid, 'clock_changed')
             return False
@@ -378,18 +362,49 @@ class Guard:
         path.mkdir(mode=0o700)
         write(path / 'intent.json', dict(job=job, req_id=rid, digest=row['digest'],
                                          worker_digest=digest(raw), deadline=now + JOB_BUDGET))
-        try:
-            subprocess.run(['systemd-run', '--user', '--collect',
-                            '--unit=muselink-probe-' + job,
-                            '--property=RuntimeMaxSec=720', sys.executable,
-                            str(HERE / 'probe_job.py'), str(path)],
-                           check=True, timeout=10, capture_output=True)
-        except (OSError, subprocess.SubprocessError):
-            self.alert(rid, 'job_launch_unknown')
-            return False
+        # The worker only commits the handoff. The resident service, outside
+        # the worker lifetime, owns the fixed subprocess and its hard timeout.
         if not self.send(rid, 'info', 'Job ' + job + '; query the original request ID.', 'handoff'):
             self.alert(rid, 'send_unknown')
+            return False
         return True
+
+    def dispatch_probes(self, submit):
+        """Only called by the supervised resident. Never retry an uncertain launch."""
+        rows = self.db.execute("""
+            SELECT r.* FROM requests r JOIN actions a ON r.id=a.id
+            WHERE r.phase='external' AND r.terminal IS NULL AND r.reason IS NULL
+            AND a.kind='handoff' AND a.state='done'
+            AND NOT EXISTS (SELECT 1 FROM actions b WHERE b.id=r.id AND b.kind='launch')
+        """).fetchall()
+        for row in rows:
+            rid, job = row['id'], row['job']
+            if not job or not re.fullmatch('[0-9a-f]{32}', job):
+                self.alert(rid, 'job_mismatch')
+                continue
+            path = self.path / job
+            try:
+                intent = json.loads((path / 'intent.json').read_bytes())
+                if (intent != dict(job=job, req_id=rid, digest=row['digest'],
+                                   worker_digest=row['worker_digest'], deadline=row['deadline'])
+                        or not (self.path / 'allow-probe').is_file()
+                        or path.is_symlink() or (path/'cancel').exists()
+                        or (path/'started').exists() or (path/'progress.json').exists()):
+                    self.alert(rid, 'job_unavailable')
+                    continue
+                now = self.clock()
+                with self.db:
+                    if not self.db.execute("""
+                        INSERT OR IGNORE INTO actions
+                        SELECT id,'launch',?,'intent' FROM requests WHERE id=?
+                        AND phase='external' AND terminal IS NULL AND reason IS NULL
+                        AND deadline>? AND heartbeat BETWEEN ? AND ?
+                    """, (now, rid, now+610, now-JOB_STALE, now)).rowcount:
+                        continue
+                    self.event(rid, 'launch_intent', job)
+                submit(rid, path, row['deadline'])
+            except (OSError, ValueError, RuntimeError):
+                self.alert(rid, 'job_launch_unknown')
 
     # ---------- replies / ledger ----------
     def send(self, rid, status, text, kind):
@@ -470,10 +485,8 @@ class Guard:
     def check_reply(self, rid, status):
         row = self.get(rid)
         if not row:
-            # Requests that predate guard enablement (baseline/held ids and
-            # other legacy ids) keep the historical reply path in the shell
-            # script; guard never claims, finalizes or re-executes them.
-            return True
+            # An explicitly held ID is read-only even for a delayed worker.
+            return not self.db.execute('SELECT 1 FROM held WHERE id=?', (rid,)).fetchone()
         if row['terminal']:
             return False
         if row['phase'] == 'refused' and status != 'error':

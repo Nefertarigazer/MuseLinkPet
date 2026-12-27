@@ -84,6 +84,11 @@ fi
 # legacy request) passes check-reply and keeps the historical delivery path.
 TRACKED=0
 if [ "$GUARDED" = "1" ]; then
+  if { [ "$STATUS" = info ] && [ "$FINAL" = true ]; } ||
+     { [ "$STATUS" != info ] && [ "$FINAL" = false ]; }; then
+    echo "inconsistent reply status and final flag" >&2
+    exit 2
+  fi
   exec 9>"$ARCH/.$REQ_ID.seq.lock"
   flock -w 12 9 || { echo "reply lock busy: $REQ_ID" >&2; exit 4; }
   if ! ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" check-reply "$REQ_ID" "$STATUS"; then
@@ -158,14 +163,23 @@ dst = sys.argv[2]
 tmp = dst + '.tmp.' + str(os.getpid())
 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 try:
-    os.write(fd, raw)
-    os.fsync(fd)
+    with os.fdopen(fd, 'wb', closefd=False) as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(fd)
 finally:
     os.close(fd)
 os.replace(tmp, dst)
+if os.name == 'posix':
+    parent = os.open(os.path.dirname(dst), os.O_RDONLY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 PYEOF
   ml_fix_owner "$ARCH/$REQ_ID.$SEQ3.reply.json"
-  flock -u 9
+  # Hold the same per-ID lock through recording and first transfer. The
+  # reconciler must not race us for a temporary name or a consumed reply.
   if ! ML_BRIDGE_HOME="$ML_BRIDGE_HOME" python3 "$DIR/bridge/guard.py" record "$REQ_ID" "$ARCH/$REQ_ID.$SEQ3.reply.json"; then
     echo "guard record failed: $REQ_ID" >&2
     exit 4
@@ -178,6 +192,10 @@ fi
 
 if [ "$PROTO" -ge 2 ]; then NAME="$REQ_ID.$SEQ3.reply.json"; else NAME="$REQ_ID.reply.json"; fi
 if [ "$GUARDED" = "1" ] && [ "$TRACKED" = "1" ]; then
+  if [ "$PROTO" = 1 ] && [ "$STATUS" = info ]; then
+    echo "REPLY_RECORDED req=$REQ_ID seq=$SEQ status=info delivery=ledger_only"
+    exit 0
+  fi
   OUT="$(timeout 15 bash "$DIR/bridge/transport.sh" receipt "$REQ_ID" "$NAME" "$SHIP" 2>/dev/null | tr -d '\r' || true)"
   case "$OUT" in
     outbox|archive)

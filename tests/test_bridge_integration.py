@@ -55,8 +55,8 @@ class GuardedBridgeShell(unittest.TestCase):
             shutil.copy(ROOT / 'vm' / 'bridge' / name, self.vm / 'bridge' / name)
         shutil.copy(ROOT / 'vm' / 'hooks' / 'bridge-postman.sh', self.vm / 'hooks' / 'bridge-postman.sh')
         shutil.copy(ROOT / 'vm' / 'hooks' / 'hook-lib.sh', self.vm / 'hooks' / 'hook-lib.sh')
-        self.rid = 'req_20261227_090500_abcdef'
-        self.old = 'req_20261227_070121_dbe49c'
+        self.rid = 'fixture_active_002'
+        self.old = 'fixture_prior_001'
         common = '''#!/usr/bin/env bash
 ML_VM_DIR="__VM__"
 ML_BRIDGE_HOME="__BRIDGE__"
@@ -124,10 +124,23 @@ ml_scp_to() { cp "$1" "$2"; }
             # init path in guard.py reads ML_BRIDGE_HOME from env; shim keeps env
             raise AssertionError('guard not enabled')
 
+    def test_guarded_fetch_failure_does_not_block_next(self):
+        common = self.vm / 'lib' / 'muselink-common.sh'
+        s = common.read_text()
+        common.write_text(s.replace('ml_scp_from() { cp', 'ml_scp_from() { [[ "$1" = */bad_head.json ]] && return 1; cp'), newline='\n')
+        (self.pc / 'inbox' / 'bad_head.json').write_text('{}')
+        self.init_guard([])
+        doc = dict(req_id=self.rid, type='question', text='safe', reply_protocol=2)
+        (self.pc / 'inbox' / (self.rid + '.json')).write_text(json.dumps(doc))
+        p = subprocess.run([BASH, str(self.vm / 'hooks' / 'bridge-postman.sh')], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn('WAKE: codex_message', p.stdout, p.stdout+p.stderr)
+        self.assertTrue((self.pc / 'inbox' / 'bad_head.json').exists())
+
     def test_guarded_postman_claims_wake_payload_and_holds_old(self):
         self.init_guard([self.old])
-        doc = {'req_id': self.rid, 'created_at': '2026-12-27T09:05:00+01:00',
-               'from': 'deepai', 'type': 'question', 'text': 'hello guard',
+        doc = {'req_id': self.rid, 'created_at': '2000-01-01T00:00:00Z',
+               'from': 'test-agent', 'type': 'question', 'text': 'hello guard',
                'payload': {}, 'reply_protocol': 2}
         (self.pc / 'inbox' / (self.rid + '.json')).write_text(json.dumps(doc), encoding='utf-8')
         p = subprocess.run([BASH, str(self.vm / 'hooks' / 'bridge-postman.sh')], env=self.env,
@@ -216,7 +229,24 @@ ml_scp_to() { cp "$1" "$2"; }
         finally:
             db.close()
 
-    def test_untracked_legacy_id_keeps_historical_reply_path(self):
+    def test_v1_reserves_single_destination_for_final(self):
+        self.init_guard([])
+        src = self.bridge / 'inbox' / (self.rid + '.json')
+        src.write_text(json.dumps(dict(req_id=self.rid, type='question')))
+        self.assertEqual(self.run_guard('reserve', self.rid, str(src)).returncode, 0)
+        self.assertEqual(self.run_guard('claim', self.rid, 'wake').returncode, 0)
+        text = self.t / 'message.txt'
+        text.write_text('test')
+        target = self.pc / 'outbox' / (self.rid + '.reply.json')
+        for status in ('info', 'ok'):
+            result = subprocess.run([BASH, str(self.vm / 'bridge' / 'muse-bridge-reply.sh'),
+                                     self.rid, status, str(text)], env=self.env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(target.exists(), status == 'ok')
+        self.assertTrue(json.loads(target.read_bytes())['final'])
+
+    def test_held_legacy_id_is_read_only(self):
         self.init_guard([self.old])
         raw = json.dumps({'req_id': self.old, 'type': 'task', 'text': 'in flight before guard',
                           'reply_protocol': 2}).encode()
@@ -226,9 +256,9 @@ ml_scp_to() { cp "$1" "$2"; }
         r = subprocess.run([BASH, str(self.vm / 'bridge' / 'muse-bridge-reply.sh'),
                             self.old, 'ok', str(final)], env=self.env,
                            capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('REPLY_SENT', r.stdout)
-        self.assertTrue((self.bridge / 'replies' / (self.old + '.001.reply.json')).exists())
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertNotIn('REPLY_SENT', r.stdout)
+        self.assertFalse((self.bridge / 'replies' / (self.old + '.001.reply.json')).exists())
         db = sqlite3.connect(str(self.bridge / 'guard' / 'state.db'))
         try:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM requests WHERE id=?',

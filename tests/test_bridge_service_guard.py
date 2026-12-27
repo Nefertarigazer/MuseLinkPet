@@ -76,6 +76,48 @@ class ServiceGuardTests(unittest.TestCase):
             g.close()
         return raw
 
+    def test_held_publish_must_stay_untouched(self):
+        rid = 'old_publish'
+        path = self.root/'inbox'/(rid+'.json')
+        path.write_text('{}')
+        with mock.patch.object(self.bs, 'run') as run:
+            self.bs.process_publish(str(path), path.name, rid)
+            run.assert_not_called()
+        self.assertTrue(path.exists())
+
+    def test_round_robin_sync_reaches_later_requests(self):
+        g = guard.Guard(self.root)
+        try:
+            ids = {'queued_%03d' % i for i in range(50)}
+            for rid in ids:
+                self.assertTrue(g.reserve(rid, b'{}'))
+            cursor = ''
+            visited = set()
+            for _ in range(5):
+                batch = self.bs.pending_batch(g, cursor, {})
+                visited.update(batch)
+                cursor = batch[-1]
+            self.assertEqual(ids, visited)
+        finally:
+            g.close()
+
+    def test_thread_heartbeat_uses_own_connection(self):
+        import threading
+        rid = 'publish_beat'
+        self.make_pipeline_request(rid)
+        g = guard.Guard(self.root)
+        try:
+            self.assertTrue(g.pipeline(rid, self.root / 'inbox' / (rid+'.json')))
+            stop = mock.Mock()
+            stop.wait.side_effect = [False, True]
+            t = threading.Thread(target=self.bs._pipeline_heartbeat, args=(g, rid, stop))
+            t.start()
+            t.join(5)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(g.db.execute("SELECT count(*) FROM events WHERE kind='heartbeat'").fetchone()[0], 1)
+        finally:
+            g.close()
+
     def test_pipeline_crash_alerts_unknown_and_keeps_request(self):
         rid = 'pub_req_001'
         raw = self.make_pipeline_request(rid)

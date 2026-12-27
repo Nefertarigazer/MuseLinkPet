@@ -1,6 +1,12 @@
 English | [中文](CHANGELOG.zh.md)
 
 # Changelog
+## Guard recovery and supervised jobs
+
+- Refuse repeated execution starts and delayed replies for held IDs. Keep queued items moving after a fetch failure and rotate receipt reconciliation.
+- Check release eligibility before moving a request and use a separate database connection for pipeline heartbeats.
+- Run the fixed endurance probe under the resident service. Keep its deadline independent of the short worker budget and verify the identity of a stalled observer before stopping it.
+
 ## 2026-12-27 New-request guard, independent observer and Pet Muse opening order
 - Bridge: added the opt-in durable new-request guard (`vm/bridge/guard.py`, `probe_job.py`, `sync_guard.py`, `transport.sh`, `guard-ctl.sh`), guarded postman intake and reply handling with per-request locks, single terminal receipts, verified PC delivery, baseline-held legacy ids and the fixed harmless external probe; `bridge-service.py` runs the patrol every 10 s under the existing supervised service and turns pipeline crashes into alerts without fabricating a final reply.
 - PC side: added the read-only `pc/bridge_watch.py` observer (120 s intake / 390 s info / 900 s publish / 720 s job budgets, visible do-not-resend popups, deduplicated acknowledgement, `-Status` snapshots, `WATCH:NEEDS_REVIEW` in waiting clients, supervised heartbeat and `watchdog_pc` escalation), `pc/verify-bridge-reply.ps1`, and `muse-call.ps1` parameter validation, `-Help` and `-Status`; `bridge-watch` scheduled-task registration is documented in install section 9.

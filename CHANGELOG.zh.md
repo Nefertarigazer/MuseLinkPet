@@ -1,6 +1,12 @@
 [English](CHANGELOG.md) | 中文
 
 # 变更记录
+## 护栏恢复与受监督作业
+
+- 拒绝重复开始执行和基线旧号的迟到回信。队首取件失败后继续巡检后续请求，轮流核对回执。
+- 发布服务先核实领取资格再移动文件，心跳线程使用独立数据库连接。
+- 固定耐久探针由常驻服务监管，使用单独的总截止时间。停止失联的观察器前先核对进程身份。
+
 ## 2026-12-27 新请求护栏、独立观察器与桌宠打开顺序
 - 桥：新增按安装显式启用的持久新请求护栏（`vm/bridge/guard.py`、`probe_job.py`、`sync_guard.py`、`transport.sh`、`guard-ctl.sh`），邮差入站与回信带逐请求锁、唯一终局回执、PC 送达校验、基线只读旧号及固定无害外部探针；`bridge-service.py` 在既有受监督服务内每 10 秒巡检，流水线崩溃只告警不伪造终局。
 - PC 侧：新增只读 `pc/bridge_watch.py` 观察器（120 秒入站 / 390 秒中间回信 / 900 秒发版 / 720 秒外部 job 预算、可见“不要重发”弹窗、去重确认、`-Status` 快照、等待中打印 `WATCH:NEEDS_REVIEW`、受监督心跳与 `watchdog_pc` 升级告警）、`pc/verify-bridge-reply.ps1`，以及 `muse-call.ps1` 参数校验、`-Help` 与 `-Status`；`bridge-watch` 计划任务安装见安装第 9 节。

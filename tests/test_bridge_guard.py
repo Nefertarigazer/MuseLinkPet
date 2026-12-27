@@ -80,6 +80,44 @@ class GuardTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, b'', b'')
         return run
 
+    def test_crash_after_begin_does_not_authorize_another_worker(self):
+        g = self.new_guard()
+        g.init([])
+        rid = 'restart_001'
+        self.assertTrue(g.reserve(rid, self.request(rid)))
+        self.assertTrue(g.claim(rid, 'wake'))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            allowed = [g.begin(rid), self.new_guard().begin(rid)]
+        self.assertEqual(sum(allowed), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNone(g.get(rid)['terminal'])
+
+    def test_concurrent_claim_and_one_final(self):
+        from concurrent.futures import ThreadPoolExecutor
+        g = self.new_guard()
+        g.init([])
+        rid = 'concurrent_001'
+        self.assertTrue(g.reserve(rid, self.request(rid)))
+
+        def attempt(i):
+            other = guard.Guard(self.root, self.clock)
+            try:
+                if i < 10:
+                    return other.claim(rid, 'wake')
+                try:
+                    other.record(rid, json.dumps(dict(req_id=rid, seq=i, final=True,
+                                                      status='ok')).encode())
+                    return True
+                except ValueError:
+                    return False
+            finally:
+                other.close()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(sum(pool.map(attempt, range(6))), 1)
+            self.assertEqual(sum(pool.map(attempt, range(10,16))), 1)
+        self.assertEqual(g.status(rid)['terminal'], 'ok')
+
     def test_baseline_held_history_and_digest_conflict(self):
         g = self.new_guard()
         g.init(['old_diag_001'])
@@ -120,8 +158,8 @@ class GuardTests(unittest.TestCase):
             self.assertTrue(g.begin('short_req_001'))
             replies = list((self.root / 'replies').glob('short_req_001.*.reply.json'))
             self.assertEqual(len(replies), 1)
-            # idempotent retry must not create a second early receipt
-            self.assertTrue(g.begin('short_req_001'))
+            # Only the first worker may pass the execution gate.
+            self.assertFalse(g.begin('short_req_001'))
             self.assertEqual(len(list((self.root / 'replies').glob('short_req_001.*.reply.json'))), 1)
             self.assertTrue(g.pulse('short_req_001'))
             # worker sends final through real reply script semantics
@@ -246,6 +284,27 @@ class GuardTests(unittest.TestCase):
         # a clean job with a late result after the deadline is not finalized
         g2 = self.new_guard()
         self.assertEqual(g2.get('probe_req_001')['reason'], 'job_overdue')
+
+    def test_service_launch_only_once_across_restarts(self):
+        g = self.new_guard()
+        g.init([])
+        (g.path / 'allow-probe').touch()
+        rid = 'probe_once'
+        self.assertTrue(g.reserve(rid, self.request(rid, text=guard.PROBE_TEXT)))
+        self.assertTrue(g.claim(rid, 'wake'))
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertTrue(g.begin(rid))
+            self.assertTrue(g.handoff(rid))
+        self.assertEqual(len(self.calls), 2)
+        submit = mock.Mock()
+        g.dispatch_probes(submit)
+        self.new_guard().dispatch_probes(submit)
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.args[0], rid)
+        self.clock.advance(70)
+        g.tick()
+        self.assertEqual(g.get(rid)['reason'], 'job_overdue')
+        self.assertIsNone(g.get(rid)['terminal'])
 
     def test_external_probe_ok_result_finalized_once(self):
         g = self.new_guard()

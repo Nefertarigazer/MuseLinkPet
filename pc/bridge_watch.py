@@ -170,16 +170,25 @@ class Observer:
             if rid.lower() in excluded or not ID.fullmatch(rid):
                 continue
             f = self.path / (rid + '.state')
-            old = read(f, {})
+            old = {}
             try:
+                old = read(f, {})
+                if not isinstance(old, dict):
+                    old = {}
+                    raise ValueError('bad state')
                 data = self.inspect(rid, copy.deepcopy(old))
             except (ValueError, AttributeError, KeyError, TypeError, OSError,
                     subprocess.SubprocessError, json.JSONDecodeError):
                 data = dict(old, req_id=rid, reason='evidence_unverified')
-            if data != old:
-                write(f, data)
-            if notify and data.get('reason'):
-                self.notify(rid, data['reason'])
+            try:
+                if data != old:
+                    write(f, data)
+                if notify and data.get('reason'):
+                    self.notify(rid, data['reason'])
+            except (OSError, subprocess.SubprocessError) as exc:
+                log_line(self, 'observer_io %s %s' % (rid, type(exc).__name__))
+                if notify:
+                    self.notify('watchdog_pc', 'observer_io')
         write(self.path / 'heartbeat.json', {'at': self.now()})
 
     def inspect(self, rid, state):
@@ -260,8 +269,10 @@ class Observer:
                     and remote.get('reason') != 'digest_conflict':
                 state.pop('reason', None)
             return state
-        if remote.get('job'):
-            state.setdefault('job_deadline', now + JOB_SECS)
+        if remote.get('job') and remote.get('phase') == 'external':
+            # A verified handoff has its own fixed budget. Never extend
+            # that budget on later pulses or on an observer restart.
+            state['deadline'] = state.setdefault('job_deadline', now + JOB_SECS)
             if state.get('last_job_beat') != remote.get('heartbeat'):
                 state.update(last_job_beat=remote.get('heartbeat'), beat_observed=now)
             if now - state.get('beat_observed', state['first']) > JOB_BEAT_SECS:
@@ -282,6 +293,48 @@ def log_line(obs, message):
             f.write('%f %s\n' % (time.time(), message[:400]))
     except OSError:
         pass
+
+
+def stop_owned_daemon(directory, pid):
+    # Never terminate a PID on the strength of a stale PID file alone.
+    # Check the executable and exact daemon command while holding its handle.
+    if os.name != 'nt' or not 0 < pid < 2**32:
+        return
+    import ctypes.wintypes as wt
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = wt.HANDLE
+    handle = wt.HANDLE(kernel.OpenProcess(0x1001, False, pid))
+    if not handle:
+        return
+    try:
+        exe = ctypes.create_unicode_buffer(32768)
+        length = wt.DWORD(len(exe))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, exe, ctypes.byref(length)):
+            return
+        if Path(exe.value).name.lower() not in ('python.exe', 'pythonw.exe'):
+            return
+        ps = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        result = subprocess.run([str(ps), '-NoProfile', '-NonInteractive', '-Command',
+            '[Console]::OutputEncoding=[Text.Encoding]::UTF8;'
+            '(Get-CimInstance Win32_Process -Filter "ProcessId=%d").CommandLine' % pid],
+            timeout=8, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            return
+        shell = ctypes.windll.shell32
+        shell.CommandLineToArgvW.restype = ctypes.POINTER(wt.LPWSTR)
+        count = ctypes.c_int()
+        argv = shell.CommandLineToArgvW(result.stdout.decode('utf-8-sig').strip(), ctypes.byref(count))
+        if argv:
+            try:
+                if (count.value == 4 and Path(argv[1]) == Path(__file__).resolve()
+                        and Path(argv[2]) == directory.parent and argv[3] == 'daemon'):
+                    kernel.TerminateProcess(handle, 1)
+            finally:
+                kernel.LocalFree(argv)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def supervise(obs, popen=None, sleep=time.sleep, clock=time.time):
@@ -341,7 +394,7 @@ def supervise(obs, popen=None, sleep=time.sleep, clock=time.time):
                     try:
                         pid = int((obs.path / 'daemon.pid').read_text().strip())
                         if pid > 0 and pid != os.getpid():
-                            os.kill(pid, 15)
+                            stop_owned_daemon(obs.path, pid)
                     except (OSError, ValueError):
                         pass
                     sleep(3)

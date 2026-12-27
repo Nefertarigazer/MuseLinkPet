@@ -80,6 +80,9 @@ while IFS= read -r name; do
   fi
   if ! ml_scp_from "$ML_PC_BRIDGE_FWD/inbox/$name" "$TMPD/$name" >/dev/null 2>&1; then
     ml_hook_event "fetch_failed" "$(ml_json req_id "$id")"
+    if [ "$guarded" = 1 ]; then
+      LAST_REASON=fetch_failed; LAST_ID="$id"; continue
+    fi
     ml_hook_silent "fetch_failed" "$(ml_json req_id "$id")"
   fi
   if [ "$guarded" = 1 ] && ! guard reserve "$id" "$TMPD/$name"; then

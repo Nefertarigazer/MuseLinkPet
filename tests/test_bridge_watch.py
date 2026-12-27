@@ -58,6 +58,21 @@ class WatchTests(unittest.TestCase):
     def state(self, rid):
         return json.loads((self.obs.path / (rid + '.state')).read_text())
 
+    def test_healthy_job_has_its_own_fixed_deadline(self):
+        rid = 'watch_probe_010'
+        _, sha = self.put_request(rid)
+        self.put_reply(rid, 1, 'info')
+        self.obs.scan()
+        for i in range(13):
+            bridge_watch.write(self.obs.path / (rid+'.vm'), dict(
+                id=rid, digest=sha, phase='external', job='fixed', heartbeat=self.clock()))
+            self.obs.scan()
+            if i < 12:
+                self.assertFalse(self.state(rid).get('reason'))
+            else:
+                self.assertEqual(self.state(rid)['reason'], 'outcome_unknown')
+            self.clock.advance(60)
+
     def test_baseline_excludes_old_and_tracks_new_with_120s_deadline(self):
         self.put_request('old_req_001')
         old_obs = bridge_watch.Observer(self.root, now=self.clock)
@@ -305,11 +320,11 @@ class WatchTests(unittest.TestCase):
             raise StopLoop
 
         with mock.patch.object(self.obs, 'notify') as notify2, \
-                mock.patch.object(bridge_watch.os, 'kill') as kill_mock:
+                mock.patch.object(bridge_watch, 'stop_owned_daemon') as kill_mock:
             with self.assertRaises(StopLoop):
                 bridge_watch.supervise(self.obs, popen=popen, sleep=sleep2, clock=self.clock)
         notify2.assert_any_call('watchdog_pc', 'observer_hung')
-        kill_mock.assert_any_call(999999, 15)
+        kill_mock.assert_any_call(self.obs.path, 999999)
         self.assertGreaterEqual(len(children), 2)
         self.assertTrue(children[-1].killed)
 
