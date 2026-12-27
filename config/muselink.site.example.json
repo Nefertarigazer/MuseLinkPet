@@ -203,6 +203,8 @@
     "_RELEASE_ZIP_NAME": "Required when enabled. Published zip name; {version} is replaced, e.g. MyApp-V{version}-win-x64.zip",
     "RELEASE_SETUP_NAME": "",
     "_RELEASE_SETUP_NAME": "Published installer name, e.g. MyApp-V{version}-Setup.exe. Empty = releases carry no installer",
+    "RELEASE_PAGE_URL": "",
+    "_RELEASE_PAGE_URL": "可选：公开下载页 URL。发版后检查页面是否已链接新文件名，缺失或不可达只在回信/日志给 WARNING，不阻断或回滚已通过复核的发版。留空不检查。",
     "RELEASE_APPROVAL": "popup",
     "_RELEASE_APPROVAL": "Used only when vm.MUSELINK_IDENTITY is not 1. popup = one-click card; delay:2 = upload, wait 2 minutes, then publish; none = publish at once (only with signed releases)",
     "RELEASE_APPROVAL_TIMEOUT": 1800,

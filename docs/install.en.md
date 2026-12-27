@@ -92,6 +92,7 @@ For an existing installation, read the original runtime files first: on the PC, 
 | publish.RELEASE_ALLOWED_DIRS | On the PC, use `Resolve-Path` to check the directories the user approved for packaging, separated by semicolons; leave empty when none are specified |
 | publish.UPLOAD_DEST_PC / UPLOAD_KEY_PC | On the PC, `ssh -G <upload target>` to check user/hostname/identityfile, and `Test-Path` to verify the key file; it may be relative to the tool directory, and the file name is not guessed |
 | publish.RELEASE_ZIP_NAME / RELEASE_SETUP_NAME | Look up the release file names in the target project's actual build output and in the updater configuration; they may contain `{version}`; leave the setup name empty when there is no installer |
+| publish.RELEASE_PAGE_URL | Optional public download page URL; after publishing, a missing link to the new files or an unreachable page only adds a WARNING without blocking or rolling back; leave empty to skip the check |
 
 Keep accounts, directories, servers and URLs empty, with a pending note, when they are not installed or cannot be found. The installer rejects a site file that lacks any of its three required items (`pc_host`, `pc_user`, `pc_tool_dir`); other empty strings are omitted by the generator, and the reader may still apply a built-in default, so an empty value does not prove the feature is disabled at runtime. Confirm the actual path during installation before enabling the related module, and do not take a fallback value for an on-site check result.
 

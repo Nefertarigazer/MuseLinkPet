@@ -92,6 +92,7 @@ Muse 官方浏览器扩展不随包安装：需要控制浏览器时按 O12 先�
 | publish.RELEASE_ALLOWED_DIRS | PC `Resolve-Path` 查用户批准的出包目录，多个用分号分隔；未指定留空 |
 | publish.UPLOAD_DEST_PC / UPLOAD_KEY_PC | PC `ssh -G <上传目标>` 查 user/hostname/identityfile，`Test-Path` 验证密钥文件；可相对工具目录，不猜文件名 |
 | publish.RELEASE_ZIP_NAME / RELEASE_SETUP_NAME | 在目标项目实际构建产物和更新器配置中查发布文件名，可含 `{version}`；无安装包时 setup 名留空 |
+| publish.RELEASE_PAGE_URL | 可选：公开下载页 URL；发版后页面未链接新文件名或不可达只给 WARNING，不阻断/回滚；留空不检查 |
 
 账号、目录、服务器、URL 未安装或查不到时保持空值并提示待办。site 的三个必填项（`pc_host`、`pc_user`、`pc_tool_dir`）缺一项，安装器就拒绝；其余空字符串由生成器省略，读取端仍可能应用内置默认值，因此“留空”不证明运行端已禁用该功能。安装时确认实际路径再启用相关模块，不把回退值当现场检测结果。
 

@@ -243,7 +243,8 @@ def publish_effective(cfg):
     """Fill the pipeline's defaults so explicit-default and omitted compare equal."""
     e = dict(cfg)
     for k, v in (("RELEASE_SSH_KEY", HOME + "/.ssh/id_ed25519"), ("RELEASE_KNOWN_HOSTS", HOME + "/.ssh/known_hosts"),
-                 ("RELEASE_STAGE", "stage"), ("RELEASE_SETUP_NAME", ""), ("RELEASE_APPROVAL", "popup"),
+                 ("RELEASE_STAGE", "stage"), ("RELEASE_SETUP_NAME", ""), ("RELEASE_PAGE_URL", ""),
+                 ("RELEASE_APPROVAL", "popup"),
                  ("RELEASE_APPROVAL_TIMEOUT", "1800"), ("RELEASE_APPROVE_LABEL", "\u53d1\u5e03"),
                  ("RELEASE_DECLINE_LABEL", "\u4e0d\u53d1\u5e03"), ("RELEASE_ALLOWED_DIRS", ""),
                  ("UPLOAD_KEY_PC", "keys\\upload-key"), ("RELEASE_UPLOAD_WAIT", "900")):

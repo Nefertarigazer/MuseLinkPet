@@ -1,6 +1,10 @@
 [English](CHANGELOG.md) | 中文
 
 # 变更记录
+## 发版流水线：冻结清单契约与 PC 传输对齐
+- `publish-release.py` 在翻转清单前和公网复核时强制校验冻结的 6 字段 `latest.json` 契约（`version`、`publishedAt`、`url`、`sha256`、`size`、`notes`）；额外字段（如 `setup`）会被拒绝并回滚，安装程序信息只留在回信文本。新增可选 `RELEASE_PAGE_URL` 下载页链接告警、中文 Windows 输出的逐行 UTF-8/GB18030 解码，以及统一的 longlink PC 传输（`MUSE_LONGLINK` 或 `workspace/tools/bin/longlink`）。
+- 文档与配置：站点示例、安装指南与协议补记冻结清单契约和可选 `RELEASE_PAGE_URL`；发布清单从单一候选提交重新生成。
+
 ## 防误触审查、确证拦截弹窗与长任务交接
 - 请求信封改为结构化短摘要 + 文件路径/SHA-256 索引：`muse-call` 新增 `-Summary`/`-File`/`-RetryOf`，hook 唤醒载荷不再携带完整 payload、脚本全文或长祈使散文；完整细节保留在请求文件，不删减不脱敏。
 - 护栏新增重试链与幂等：无 begin 到截止写结构化 `error` 终局（原因未证实，不弹窗），请请求方以新号 + `-RetryOf` 重发；最多重试 1 次，原号终局不可复活。确证 `event_hook_input_refused` 先写 `confirmed_refusal` 终局并给一次结构化重试（不弹窗）；重试仍被确证拦截或额度用尽才标记 `blocked_review_required` 并每链弹窗一次；未确证重试用尽只保留可见状态。`needs-user` 的 Ao 授权/审批直接对话请 Ao 拍板，不靠换说法重试，也不经未签名桥请求转述批准。

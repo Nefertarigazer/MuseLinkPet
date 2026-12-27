@@ -81,7 +81,7 @@ ensure_env()
 HOME = os.environ.get("ML_VM_HOME") or os.path.expanduser("~")
 BRIDGE = os.environ["ML_BRIDGE_HOME"]
 PC_TOOL_DIR = os.environ["PC_TOOL_DIR"]
-PC_SH = f"{VM_DIR}/pc.sh"
+LONGLINK = os.environ.get("MUSE_LONGLINK") or os.path.join(HOME, "workspace/tools/bin/longlink")
 REPLY = f"{VM_DIR}/bridge/muse-bridge-reply.sh"
 POPUP_ASK = f"{VM_DIR}/popup-ask.sh"
 VERSION_RX = re.compile(r"^\d+\.\d+\.\d+$")
@@ -131,6 +131,24 @@ TEST_DIR = conf("RELEASE_TEST_DIR", WEB_DIR.rstrip("/") + "-test")
 STAGE = conf("RELEASE_STAGE", "stage")
 BASE_URL = conf("RELEASE_BASE_URL").rstrip("/")
 LATEST_URL = conf("RELEASE_LATEST_URL", BASE_URL + "/latest.json")
+# latest.json is a FROZEN contract: installed clients' update-manifest
+# parser accepts exactly these six fields and errors out on any extra
+# one, which kills update checks fleet-wide (seen in past releases).
+# The manifest is built ONLY from these keys, the flip is refused if
+# the set ever differs, and stage 8 rolls back if the live manifest's
+# set differs. Never add a field here; extra metadata belongs in the
+# reply text or on the download page, not in latest.json.
+FROZEN_MANIFEST_KEYS = frozenset(("version", "publishedAt", "url", "sha256", "size", "notes"))
+
+
+def manifest_key_error(manifest):
+    keys = set(manifest)
+    if keys != FROZEN_MANIFEST_KEYS:
+        return f"manifest fields {sorted(keys)} != frozen six {sorted(FROZEN_MANIFEST_KEYS)}"
+    return None
+
+
+PAGE_URL = conf("RELEASE_PAGE_URL", "")      # optional public download page; stage 8 warns if it still links an older version
 ZIP_NAME = conf("RELEASE_ZIP_NAME")          # e.g. App-V{version}-win-x64.zip
 SETUP_NAME = conf("RELEASE_SETUP_NAME", "")  # e.g. App-V{version}-Setup.exe
 APPROVAL = conf("RELEASE_APPROVAL", "popup")
@@ -158,10 +176,25 @@ def log(msg):
         pass
 
 
+def decode_output(data):
+    """Decode per line: UTF-8 first, non-UTF-8 lines as GB18030 (Chinese PC)."""
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ""
+    out = []
+    for line in data.splitlines(keepends=True):
+        try:
+            out.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            out.append(line.decode("gb18030", errors="replace"))
+    return "".join(out)
+
+
 def run(cmd, timeout=120, input_text=None, env=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=timeout, input=input_text, env=env)
-    return p.returncode, (p.stdout or ""), (p.stderr or "")
+    payload = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout, input=payload, env=env)
+    return p.returncode, decode_output(p.stdout), decode_output(p.stderr)
 
 
 def server(cmd, timeout=120):
@@ -173,7 +206,7 @@ def psq(s):
 
 
 def pc_ps(code, timeout=120):
-    return run([PC_SH, "ps", code], timeout=timeout)
+    return run([LONGLINK, "run", "legion", "--", code], timeout=timeout)
 
 
 def pc_put_json(obj, name):
@@ -183,7 +216,7 @@ def pc_put_json(obj, name):
         local = f.name
     try:
         fwd = PC_TOOL_DIR.replace("\\", "/") + "/" + name
-        rc, out, err = run([PC_SH, "scp-to", local, fwd], timeout=120)
+        rc, out, err = run([LONGLINK, "put", "legion", local, fwd], timeout=120)
         if rc != 0:
             raise Refuse("pc_io", f"could not stage {name} on the PC: {(err or out).strip()[:200]}")
     finally:
@@ -465,7 +498,7 @@ def main():
         # a status.txt left by an earlier run must not be read as this run's
         pc_ps(f"Remove-Item -LiteralPath {psq(PC_TOOL_DIR + chr(92) + 'upload-work' + chr(92) + 'status.txt')} "
               "-Force -ErrorAction SilentlyContinue", timeout=60)
-        rc, out, err = run([PC_SH, "ssh", "schtasks /Run /TN bridge-publish-upload"], timeout=60)
+        rc, out, err = run([LONGLINK, "run", "legion", "--", "schtasks /Run /TN bridge-publish-upload"], timeout=60)
         if rc != 0:
             raise Refuse("upload", f"could not start the upload task: {(out + err).strip()[:200]}")
         names = " ".join(n for n, _, _, _ in files)
@@ -517,8 +550,9 @@ def main():
         manifest = {"version": version, "publishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "url": f"{BASE_URL}/{zip_name}", "sha256": declared_sha, "size": declared_size,
                     "notes": notes}
-        if setup_path:
-            manifest["setup"] = {"url": f"{BASE_URL}/{setup_name}", "sha256": setup_sha, "size": setup_size}
+        _mkerr = manifest_key_error(manifest)
+        if _mkerr:
+            raise Refuse("publish", _mkerr + "; refusing to flip latest.json")
         rc, out, err = run(SERVER_SSH + [SERVER, "cat > /tmp/muselink-latest-new.json"], timeout=120,
                            input_text=json.dumps(manifest, ensure_ascii=False, indent=2))
         if rc != 0:
@@ -542,6 +576,10 @@ def main():
             try:
                 with urllib.request.urlopen(LATEST_URL, timeout=30) as r:
                     live = json.load(r)
+                _lkerr = manifest_key_error(live)
+                if _lkerr:
+                    rollback()
+                    raise Refuse("public_verify", f"live manifest rejected: {_lkerr}; rolled back to {old_v}")
                 if live.get("version") != version or live.get("sha256") != declared_sha:
                     rollback()
                     raise Refuse("public_verify", f"live manifest shows {live.get('version')}; rolled back to {old_v}")
@@ -565,6 +603,20 @@ def main():
             raise Refuse("public_verify", f"public verification unreachable after 3 attempts ({last_err}); "
                                           f"manifest rolled back to {old_v}")
         log(f"{req_id}: stage8 ok public verification passed")
+        page_warning = None
+        if PAGE_URL:
+            try:
+                with urllib.request.urlopen(PAGE_URL, timeout=30) as r:
+                    page_html = r.read().decode("utf-8", "replace")
+                want = [zip_name] + ([setup_name] if setup_path else [])
+                missing = [n for n in want if n not in page_html]
+                if missing:
+                    page_warning = (f"download page {PAGE_URL} does not link {missing}; "
+                                    "it still points at an older version - update the page")
+            except Exception as e:  # a page problem must not fail a good release
+                page_warning = f"download page {PAGE_URL} could not be checked ({e})"
+            if page_warning:
+                log(f"{req_id}: stage8 WARNING {page_warning}")
         lines = [f"release {version} published (gate: {gate}).",
                  f"zip sha256={declared_sha} size={declared_size}: declared = measured on the PC = landed on the server."]
         if setup_path:
@@ -572,6 +624,8 @@ def main():
         if used_grant:
             lines.append(f"grant {used_grant} used; uses left: {uses_left}.")
         lines.append(f"latest.json now {version} (previous kept as latest.json.bak-{old_v}); public manifest and downloads verified.")
+        if page_warning:
+            lines.append("WARNING: " + page_warning)
         reply("ok", "\n".join(lines))
         print(json.dumps({"ok": True, "version": version, "zip_sha256": declared_sha, "setup": bool(setup_path)}))
         return 0

@@ -1,6 +1,10 @@
 English | [中文](CHANGELOG.zh.md)
 
 # Changelog
+## Release pipeline: frozen manifest contract and PC transport alignment
+- `publish-release.py` now enforces the frozen six-field `latest.json` contract (`version`, `publishedAt`, `url`, `sha256`, `size`, `notes`) before flipping and on public read-back; extra fields such as `setup` are refused and trigger rollback, while installer details remain in the reply text. Added an optional `RELEASE_PAGE_URL` download-page warning, per-line UTF-8/GB18030 decoding for Chinese Windows output, and the shared longlink PC transport (`MUSE_LONGLINK` or `workspace/tools/bin/longlink`).
+- Docs and configuration: documented the frozen manifest and optional `RELEASE_PAGE_URL` in the site example, install guides and protocol; release manifests regenerated from the single candidate commit.
+
 ## Fewer review false triggers, confirmed-block popup and long-task handoff
 - Structured short request envelope plus file path/SHA-256 refs: `muse-call` adds `-Summary`/`-File`/`-RetryOf`; the hook wake payload no longer carries the full payload, script bodies or long imperative prose. Full details stay in the request file without deletion or redaction.
 - Guard retry chains and idempotency: a deadline with no begin writes a structured `error` final (unconfirmed cause, no popup) asking for a NEW request with `-RetryOf`; retries are limited to 1 and old IDs stay terminal. A confirmed `event_hook_input_refused` proof first writes a `confirmed_refusal` final with one structured retry and no popup; only a refused retry or exhausted budget sets `blocked_review_required` and pops up Ao once per chain; exhausted unconfirmed retries stay visible only. `needs-user` Ao approval/authorization is asked directly in conversation, never retried via rephrasing or forwarded as an unsigned bridge approval request.

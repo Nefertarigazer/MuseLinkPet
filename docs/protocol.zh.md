@@ -36,6 +36,8 @@ VM 根为 `$ML_BRIDGE_HOME`：`inbox/working/processed/rejected` 是处理阶段
 
 发版 payload：`version`、`package_path`、`sha256`、`package_size`、`notes`；可选 `setup_path`、`setup_sha256`、`setup_size`、`test`。事实由执行点在目标机器测量。`pc/muse-call.ps1` 提供对应参数；流水线在 `vm/bridge/pipelines/publish-release.py`。
 
+`latest.json` 是冻结的 6 字段契约，只允许 `version`、`publishedAt`、`url`、`sha256`、`size`、`notes`；安装程序信息只写入回信，不进入清单。流水线在翻转前和公网复核时都校验字段集合，多字段或缺字段会拒绝翻转/回滚，避免已安装客户端更新检查失败。配置 `RELEASE_PAGE_URL` 时，发版后额外检查下载页是否链接本次文件名，缺失或页面不可达只在回信/日志给 WARNING，不回滚已通过公网复核的发版。
+
 停用名 `publish-voicebridge` 映射为 `publish-release`。PC 入口先归一再签名；VM 的 `RETIRED_TYPES` / `current_type()`、策略入口和排队请求读取处兼容旧输入。原始签名文本保持原字节，业务处理使用归一类型。新请求只发当前名称；删除兼容的条件见 [RULES E9](../RULES.zh.md#二工程规矩改这个项目的人和代理)。
 
 回信字段：`req_id`、递增 `seq`、布尔 `final`、`status`、`replied_at`、`from:"muse"`、`reply_protocol`、`text`。`seq` 从 1 起，每封在 VM 台账独立保存。显式 final 优先；没有 final 时 `info` 为中间回信，`ok/error/needs-user` 为终局。客户端输出中间回信后继续等待终局。
