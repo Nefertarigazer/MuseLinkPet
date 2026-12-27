@@ -76,6 +76,18 @@ class ServiceGuardTests(unittest.TestCase):
             g.close()
         return raw
 
+    def test_watchdog_pc_scan_uses_longlink_path_and_legion_target(self):
+        self.assertTrue(self.bs.LONGLINK.endswith('workspace/tools/bin/longlink'))
+        self.bs.PC_BRIDGE_DIR = 'C:/Users/example/es-tool/muse-bridge'
+        done = subprocess.CompletedProcess([], 0, '', '')
+        with mock.patch.object(self.bs, 'run', return_value=done) as run:
+            self.bs.watchdog()
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[0], self.bs.LONGLINK)
+        self.assertEqual(cmd[1:4], ['run', 'legion', '--'])
+        self.assertIn("'claimed'", cmd[4])
+        self.assertNotIn('pc.sh', ' '.join(cmd))
+
     def test_held_publish_must_stay_untouched(self):
         rid = 'old_publish'
         path = self.root/'inbox'/(rid+'.json')

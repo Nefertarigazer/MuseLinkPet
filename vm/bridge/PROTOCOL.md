@@ -31,11 +31,18 @@ and [PROTOCOL.en.md](PROTOCOL.en.md). Both include the mandatory guard steps bel
    delivery is pending reconciliation by the independent sync service: do not
    resend under a new ID, do not edit `guard/state.db`, `processed/` or the ledger.
 5. Blocked / unconfirmed timeout: a confirmed pre-execute
-   `event_hook_input_refused` proof writes an `error` final and marks
-   `blocked_review_required` for the Ao popup (once per retry chain). A deadline
-   with no begin writes a structured `error` final with `CAUSE: unconfirmed`
-   and **no popup**; rephrase and send a NEW request with `-RetryOf <old ID>`
-   (at most 2 retries). Old IDs never reopen; never resend or fabricate refused.
+   `event_hook_input_refused` proof writes an `error` final with
+   `confirmed_refusal` and allows exactly ONE structured retry (short summary
+   + file path/hash) as a NEW request with `-RetryOf <old ID>`, with no popup.
+   Only if that retry is also confirmed refused (or no retry budget remains)
+   does the guard mark `blocked_review_required` for the Ao popup (once per
+   retry chain). A deadline with no begin writes a structured `error` final
+   with `CAUSE: unconfirmed` and **no popup**; rephrase and send at most ONE
+   NEW request with `-RetryOf <old ID>`. Old IDs never reopen; never resend or
+   fabricate refused. `needs-user` (Ao approval/authorization, spending,
+   credentials, irreversible actions) is not retried via rephrasing: ask Ao
+   directly in the conversation; Ao-approved work is executed directly by Muse,
+   not resubmitted as an unsigned bridge approval request.
 6. The resident publish-release pipeline has a 4-hour budget (hours-scale),
    not the old 10-15 minute cutoff. Request IDs in the guard baseline are
    historical and held: report them read-only by the original ID and never

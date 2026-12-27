@@ -41,7 +41,7 @@ LONG_PROGRESS_EVERY = 180  # bridge-side progress info cadence for long work
 WORKER_STALE = 120       # executing/publishing without a pulse this long
 DELIVERY_GRACE = 45      # final ledger entry not confirmed on PC by then
 MAX_SEQ = 999
-MAX_REPHRASE = 2         # original + at most two rephrased retries
+MAX_REPHRASE = 1         # original + at most one structured retry
 PROBE_TEXT = 'MuseLink endurance probe 610'
 BLOCKED_REASON = 'blocked_review_required'
 HIST_DIRS = ('inbox', 'claimed', 'sent', 'working', 'pending', 'processed', 'done',
@@ -759,17 +759,20 @@ class Guard:
             if row['terminal']:
                 late_confirmation = True
             attempts = int(row['retry_no'] or 0)
-        if late_confirmation:
-            self._maybe_alert_blocked(rid)
-            return True
         retryable = attempts < MAX_REPHRASE
+        if late_confirmation:
+            # A delayed proof still only pops up once no structured retry remains.
+            if not retryable:
+                self._maybe_alert_blocked(rid)
+            return True
         root = row['retry_root'] or rid
         if retryable:
-            action = ('Rephrase the request without copying scripts or long imperative prose '
-                      'into the wake input; keep details in files by path/hash and send a NEW '
-                      'request with -RetryOf %s. Do not resend this request ID.' % rid)
+            action = ('Rephrase into the structured envelope without copying scripts or long '
+                      'imperative prose into the wake input; keep details in files by path/hash '
+                      'and send ONE NEW request with -RetryOf %s (at most %d retry). '
+                      'Do not resend this request ID.' % (rid, MAX_REPHRASE))
         else:
-            action = ('Automatic retry budget is exhausted. Do not retry again; Ao/operator '
+            action = ('Retry already refused or budget exhausted. Do not retry again; Ao/operator '
                       'review is required. Do not resend this request ID.')
         text = (
             'SUMMARY: Input safety review refused this request before execution.\n'
@@ -781,9 +784,10 @@ class Guard:
             'RETRYABLE: %s\n'
             'ACTION: %s'
             % (rid, root, run, 'yes' if retryable else 'no', action))
-        # Set the Ao-review marker before the final ledger entry so both the
-        # terminal snapshot and the final reply carry the confirmed block.
-        self._maybe_alert_blocked(rid)
+        # First confirmed refusal gets its one structured retry without bothering
+        # Ao. Only a refused retry / exhausted chain sets the Ao popup marker.
+        if not retryable:
+            self._maybe_alert_blocked(rid)
         ok = self.send(rid, 'error', text, 'final')
         if not ok:
             self.alert(rid, 'send_unknown')

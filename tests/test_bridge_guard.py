@@ -241,8 +241,8 @@ class GuardTests(unittest.TestCase):
         row = g.get('refuse_req_001')
         self.assertEqual(row['terminal'], 'error')
         self.assertEqual(row['blocked_kind'], 'confirmed_refusal')
-        self.assertEqual(row['reason'], guard.BLOCKED_REASON)
-        self.assertIn(guard.BLOCKED_REASON, [n['reason'] for n in g.status('refuse_req_001')['notices']])
+        self.assertIsNone(row['reason'])
+        self.assertNotIn(guard.BLOCKED_REASON, [n['reason'] for n in g.status('refuse_req_001')['notices']])
         self.assertIn('event_hook_input_refused', (self.root / 'replies' / 'refuse_req_001.000.reply.json').read_text())
         self.assertIn('RETRYABLE: yes', (self.root / 'replies' / 'refuse_req_001.000.reply.json').read_text())
         # a second final or changed ledger file is refused
@@ -372,7 +372,13 @@ class GuardTests(unittest.TestCase):
         with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
             self.assertTrue(g.observe_run('chain0_001', self.proof_for('chain0_001')))
             row0 = g.get('chain0_001')
-            self.assertEqual(row0['reason'], guard.BLOCKED_REASON)
+            self.assertEqual(row0['blocked_kind'], 'confirmed_refusal')
+            self.assertIsNone(row0['reason'])
+            self.assertEqual(g.db.execute(
+                'SELECT COUNT(*) FROM notices WHERE reason=?',
+                (guard.BLOCKED_REASON,)).fetchone()[0], 0)
+            self.assertIn('RETRYABLE: yes', (self.root / 'replies' /
+                                             'chain0_001.000.reply.json').read_text())
             self.assertFalse(g.begin('chain0_001'))  # terminal; late worker refused
         self.make_retry('chain1_001', 'chain0_001')
         with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
@@ -382,26 +388,26 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(row1['retry_root'], 'chain0_001')
         self.assertEqual(row1['retry_no'], 1)
         self.assertEqual(row1['terminal'], 'error')
-        # The first confirmed block already notified Ao for this chain.
+        self.assertEqual(row1['blocked_kind'], 'confirmed_refusal')
+        self.assertEqual(row1['reason'], guard.BLOCKED_REASON)
+        self.assertIn('RETRYABLE: no', (self.root / 'replies' /
+                                        'chain1_001.000.reply.json').read_text())
+        # The refused retry notified Ao exactly once for this chain.
         self.assertEqual(g.db.execute(
             'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
-            ('chain1_001', guard.BLOCKED_REASON)).fetchone()[0], 0)
+            ('chain1_001', guard.BLOCKED_REASON)).fetchone()[0], 1)
+        # A third request is beyond the one-retry budget: begin refuses and
+        # writes a final without letting business work run or popping up again.
         self.make_retry('chain2_001', 'chain1_001')
-        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
-            self.assertTrue(g.observe_run('chain2_001', self.proof_for(
-                'chain2_001', 'event-hook-aaaa5555', 'worker-bbbb6666')))
         self.assertEqual(g.get('chain2_001')['retry_no'], 2)
-        self.assertIn('RETRYABLE: no', (self.root / 'replies' /
-                                        'chain2_001.000.reply.json').read_text())
-        # Attempt 3 is beyond the bounded rephrase budget: begin refuses and
-        # writes a final without letting business work run.
-        self.make_retry('chain3_001', 'chain2_001')
-        self.assertEqual(g.get('chain3_001')['retry_no'], 3)
         with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
-            self.assertFalse(g.begin('chain3_001'))
-        self.assertEqual(g.get('chain3_001')['terminal'], 'error')
+            self.assertFalse(g.begin('chain2_001'))
+        self.assertEqual(g.get('chain2_001')['terminal'], 'error')
         self.assertIn('retry_limit_exceeded', (self.root / 'replies' /
-                                               'chain3_001.000.reply.json').read_text())
+                                               'chain2_001.000.reply.json').read_text())
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE reason=?',
+            (guard.BLOCKED_REASON,)).fetchone()[0], 1)
         self.assertEqual(g.get('chain0_001')['terminal'], 'error')
 
     def test_unconfirmed_exhausted_retries_visible_not_popup(self):
@@ -413,24 +419,32 @@ class GuardTests(unittest.TestCase):
             self.clock.advance(181)
             g.tick()
             self.assertEqual(g.get('unc0_001')['blocked_kind'], 'not_started_unconfirmed')
+            root_reply = (self.root / 'replies' / 'unc0_001.000.reply.json').read_text()
+            self.assertIn('RETRYABLE: yes', root_reply)
             self.make_retry('unc1_001', 'unc0_001')
             self.clock.advance(181)
             g.tick()
-            self.make_retry('unc2_001', 'unc1_001')
-            self.clock.advance(181)
-            g.tick()
-        row = g.get('unc2_001')
-        self.assertEqual(row['retry_no'], 2)
+        row = g.get('unc1_001')
+        self.assertEqual(row['retry_no'], 1)
         self.assertEqual(row['terminal'], 'error')
         self.assertEqual(row['blocked_kind'], 'not_started_unconfirmed')
-        reply = (self.root / 'replies' / 'unc2_001.000.reply.json').read_text()
+        reply = (self.root / 'replies' / 'unc1_001.000.reply.json').read_text()
         self.assertIn('RETRYABLE: no', reply)
         self.assertIn('NOT a confirmed safety-review block', reply)
         self.assertEqual(g.db.execute(
             'SELECT COUNT(*) FROM notices WHERE reason=?', (guard.BLOCKED_REASON,)).fetchone()[0], 0)
         self.assertEqual(g.db.execute(
             'SELECT COUNT(*) FROM notices WHERE id=? AND reason=?',
-            ('unc2_001', 'retry_exhausted_unconfirmed')).fetchone()[0], 1)
+            ('unc1_001', 'retry_exhausted_unconfirmed')).fetchone()[0], 1)
+        # Extra attempts beyond the single retry never begin and stay hidden.
+        self.make_retry('unc2_001', 'unc1_001')
+        with mock.patch.object(guard.subprocess, 'run', side_effect=self.fake_reply(g)):
+            self.assertFalse(g.begin('unc2_001'))
+        self.assertIn('retry_limit_exceeded', (self.root / 'replies' /
+                                               'unc2_001.000.reply.json').read_text())
+        self.assertEqual(g.get('unc2_001')['terminal'], 'error')
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE reason=?', (guard.BLOCKED_REASON,)).fetchone()[0], 0)
 
     def test_late_begin_is_slow_worker_not_review_block(self):
         g = self.new_guard()
@@ -512,7 +526,10 @@ class GuardTests(unittest.TestCase):
         row = g.get('inboxproof_001')
         self.assertEqual(row['terminal'], 'error')
         self.assertEqual(row['blocked_kind'], 'confirmed_refusal')
-        self.assertEqual(row['reason'], guard.BLOCKED_REASON)
+        self.assertIsNone(row['reason'])
+        self.assertEqual(g.db.execute(
+            'SELECT COUNT(*) FROM notices WHERE reason=?',
+            (guard.BLOCKED_REASON,)).fetchone()[0], 0)
         self.assertTrue((folder / 'done' / 'inboxproof_001.json').exists())
 
     def test_probe_job_budget_exclusive_start_and_cancel(self):

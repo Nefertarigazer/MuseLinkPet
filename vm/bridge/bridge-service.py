@@ -55,7 +55,7 @@ PENDING = f"{BASE}/pending"
 MUSELINK_CLI = f"{VM_DIR}/muselink_id/cli.py"
 PIPELINE = f"{VM_DIR}/bridge/pipelines/publish-release.py"
 REPLY = f"{VM_DIR}/bridge/muse-bridge-reply.sh"
-PC_SH = f"{VM_DIR}/pc.sh"
+LONGLINK = os.environ.get("MUSE_LONGLINK") or os.path.join(os.environ.get("ML_VM_HOME") or os.path.expanduser("~"), "workspace/tools/bin/longlink")
 PUBLISH_TYPES = {"publish-release"}
 VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,95}$")
 POLL_SECS = 15
@@ -77,7 +77,7 @@ _enroll_req = None
 
 def decode_output(data):
     """Child output is read as bytes and decoded per line, never strictly.
-    PowerShell on a Chinese-locale PC answers through pc.sh with chunks in
+    PowerShell on a Chinese-locale PC answers through longlink with chunks in
     the OEM code page (GBK), e.g. localized progress/CLIXML on stderr. With
     text=True one such byte raised UnicodeDecodeError inside subprocess.run
     and took the call down with it (the 2.6 rehearsal rollback), although the
@@ -285,7 +285,7 @@ def watchdog():
           "Get-ChildItem -LiteralPath $d -Filter *.json -File -ErrorAction SilentlyContinue | "
           "ForEach-Object { $_.BaseName + ' ' + [int]((Get-Date) - $_.LastWriteTime).TotalSeconds }")
     try:
-        p = run([PC_SH, "ps", ps], timeout=90)
+        p = run([LONGLINK, "run", "legion", "--", ps], timeout=90)
         for line in (p.stdout or "").splitlines():
             parts = line.strip().rsplit(" ", 1)
             if len(parts) != 2 or not VALID_ID.match(parts[0]):
